@@ -94,7 +94,7 @@ if __name__ == '__main__':
         "CONTENT_ID": "UP9000-XBOX00001_00-XBOXCONFIGURATOR",
         "DOWNLOAD_DATA_SIZE": 0,
         "SYSTEM_VER": 0,
-        "TITLE": "OneFamily Companion",
+        "TITLE": "OneFamily ES",
         "TITLE_ID": "XBOX00001",
         "VERSION": sfo_ver
     }

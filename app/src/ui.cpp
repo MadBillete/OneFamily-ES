@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "lang.h"
 #include "onefamily_version.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -292,15 +293,17 @@ void UI::draw_circle_outline(Scene2D* scene, int centerX, int centerY, int radiu
 void UI::draw_text(Scene2D* scene, const std::string& text, FT_Face face, int startX, int baselineY, Color color) {
     if (!scene || !face) return;
     Color dummyBg = { 0, 0, 0 };
-    scene->DrawText((char*)text.c_str(), face, startX, baselineY, dummyBg, color);
+    std::string out = lang_to_render(tr(text));
+    scene->DrawText((char*)out.c_str(), face, startX, baselineY, dummyBg, color);
 }
 
 void UI::draw_text_centered(Scene2D* scene, const std::string& text, FT_Face face, int centerX, int baselineY, Color color) {
     if (!scene || !face) return;
-    int totalWidth = scene->GetTextWidth(text.c_str(), face);
+    std::string out = lang_to_render(tr(text));
+    int totalWidth = scene->GetTextWidth(out.c_str(), face);
     int startX = centerX - (totalWidth / 2);
     Color dummyBg = { 0, 0, 0 };
-    scene->DrawText((char*)text.c_str(), face, startX, baselineY, dummyBg, color);
+    scene->DrawText((char*)out.c_str(), face, startX, baselineY, dummyBg, color);
 }
 
 void UI::draw_btn_badge(Scene2D* scene, int x, int y, int w, int h, const char* label, bool pressed) {
@@ -488,7 +491,7 @@ void UI::render(Scene2D* scene, const AppConfig& cfg, int currentTabId, int sele
 
         // Position Indicator text below scrollbar: e.g. "3 / 5"
         char posStr[16];
-        snprintf(posStr, sizeof(posStr), "%d / %d", selectedCard + 1, TOTAL_CARDS);
+        snprintf(posStr, sizeof(posStr), tr("%d / %d"), selectedCard + 1, TOTAL_CARDS);
         draw_text_centered(scene, posStr, fontFooter, scrollTrackX + 3, scrollTrackY + scrollTrackH + 24, COLOR_TEXT_DIM);
 
         // 5. Footer for Settings
@@ -559,7 +562,7 @@ void UI::render(Scene2D* scene, const AppConfig& cfg, int currentTabId, int sele
         } else if (upState == UPDATER_DOWNLOADING) {
             UpdaterProgress prog = updater->get_progress();
             char dlTitle[128];
-            snprintf(dlTitle, sizeof(dlTitle), "Downloading Update: %d%% (%llu MB / %llu MB)",
+            snprintf(dlTitle, sizeof(dlTitle), tr("Downloading Update: %d%% (%llu MB / %llu MB)"),
                      prog.percent,
                      (unsigned long long)(prog.bytesReceived / (1024 * 1024)),
                      (unsigned long long)(prog.totalBytes / (1024 * 1024)));
@@ -681,30 +684,30 @@ void UI::render_wizard(Scene2D* scene, const InstallResult& res, int frameID) {
     // Item 1: Payload
     if (res.payloadCopied) {
         draw_text(scene, res.isUpdate ? "[OK] Payload Updated:" : "[OK] Payload File:", fontCardTitle, cardX + 50, lineY, COLOR_BLUE_BRIGHT);
-        draw_text(scene, res.isUpdate ? "Replaced with latest version (/data/payloads/onefamily.bin)" : "Installed to /data/payloads/onefamily.bin", fontCardDesc, cardX + 300, lineY, COLOR_WHITE);
+        draw_text(scene, res.isUpdate ? "Replaced with latest version (/data/payloads/onefamily.bin)" : "Installed to /data/payloads/onefamily.bin", fontCardDesc, cardX + 340, lineY, COLOR_WHITE);
     } else {
         draw_text(scene, "[FAIL] Payload File:", fontCardTitle, cardX + 50, lineY, Color{ 255, 80, 80 });
-        draw_text(scene, "Failed to copy payload to /data/payloads/onefamily.bin", fontCardDesc, cardX + 300, lineY, COLOR_WHITE);
+        draw_text(scene, "Failed to copy payload to /data/payloads/onefamily.bin", fontCardDesc, cardX + 340, lineY, COLOR_WHITE);
     }
     lineY += lineStep;
 
     // Item 2: Config
     if (res.configCreated) {
         draw_text(scene, res.isUpdate ? "[OK] Configuration:" : "[OK] Configuration:", fontCardTitle, cardX + 50, lineY, COLOR_BLUE_BRIGHT);
-        draw_text(scene, res.isUpdate ? "Replaced /data/onefamily/onefamily.ini with latest version & defaults" : "Initialized /data/onefamily/onefamily.ini with optimal settings", fontCardDesc, cardX + 300, lineY, COLOR_WHITE);
+        draw_text(scene, res.isUpdate ? "Replaced /data/onefamily/onefamily.ini with latest version & defaults" : "Initialized /data/onefamily/onefamily.ini with optimal settings", fontCardDesc, cardX + 340, lineY, COLOR_WHITE);
     } else {
         draw_text(scene, "[FAIL] Configuration:", fontCardTitle, cardX + 50, lineY, Color{ 255, 80, 80 });
-        draw_text(scene, "Failed to create configuration file", fontCardDesc, cardX + 300, lineY, COLOR_WHITE);
+        draw_text(scene, "Failed to create configuration file", fontCardDesc, cardX + 340, lineY, COLOR_WHITE);
     }
     lineY += lineStep;
 
     // Item 3: Auto-boot in payloads.ini
     if (res.autobootConfigured) {
         draw_text(scene, "[OK] Auto-Boot:", fontCardTitle, cardX + 50, lineY, COLOR_BLUE_BRIGHT);
-        draw_text(scene, res.isUpdate ? "Verified in /data/GoldHEN/payloads.ini ([AutoRun])" : "Registered in /data/GoldHEN/payloads.ini ([AutoRun])", fontCardDesc, cardX + 300, lineY, COLOR_WHITE);
+        draw_text(scene, res.isUpdate ? "Verified in /data/GoldHEN/payloads.ini ([AutoRun])" : "Registered in /data/GoldHEN/payloads.ini ([AutoRun])", fontCardDesc, cardX + 340, lineY, COLOR_WHITE);
     } else {
         draw_text(scene, "[FAIL] Auto-Boot:", fontCardTitle, cardX + 50, lineY, Color{ 255, 80, 80 });
-        draw_text(scene, "Failed to register auto-boot entry in payloads.ini", fontCardDesc, cardX + 300, lineY, COLOR_WHITE);
+        draw_text(scene, "Failed to register auto-boot entry in payloads.ini", fontCardDesc, cardX + 340, lineY, COLOR_WHITE);
     }
 
     // Divider
@@ -822,7 +825,7 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
         draw_circle(scene, px + 16, py + 19, 5, dotColor);
 
         char slotLabel[48];
-        snprintf(slotLabel, sizeof(slotLabel), "Player %d %s", s + 1, isConn ? "(Active)" : "(Off)");
+        snprintf(slotLabel, sizeof(slotLabel), tr("Player %d %s"), s + 1, isConn ? tr("(Active)") : tr("(Off)"));
         draw_text(scene, slotLabel, fontSubtitle, px + 30, py + 26, isSel ? COLOR_WHITE : (isConn ? Color{ 200, 220, 240 } : COLOR_TEXT_DIM));
     }
 
@@ -849,14 +852,14 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
 
         draw_image(scene, iconInfo, warnX + 40, warnY + 42);
         char noPadTitle[64];
-        snprintf(noPadTitle, sizeof(noPadTitle), "Slot %d (Player %d): Disconnected", tester.selectedSlot + 1, tester.selectedSlot + 1);
+        snprintf(noPadTitle, sizeof(noPadTitle), tr("Slot %d (Player %d): Disconnected"), tester.selectedSlot + 1, tester.selectedSlot + 1);
         draw_text(scene, noPadTitle, fontCardTitle, warnX + 105, warnY + 68, COLOR_WHITE);
 
         int textY = warnY + 130;
         draw_text(scene, "The Input Tester operates in pure hardware mode to isolate inputs per player slot.",
                   fontCardDesc, warnX + 40, textY, COLOR_TEXT_DIM);
         textY += 40;
-        snprintf(buf, sizeof(buf), "No controller is currently active on Slot %d (Player %d).", tester.selectedSlot + 1, tester.selectedSlot + 1);
+        snprintf(buf, sizeof(buf), tr("No controller is currently active on Slot %d (Player %d)."), tester.selectedSlot + 1, tester.selectedSlot + 1);
         draw_text(scene, buf, fontCardDesc, warnX + 40, textY, COLOR_WHITE);
         textY += 40;
         draw_text(scene, "Press [D-Pad Left] / [D-Pad Right] to switch to another player slot,",
@@ -868,7 +871,7 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
         // Footer for disconnected state
         scene->DrawRectangle(60, 865, 1800, 2, COLOR_DIVIDER);
         draw_image(scene, iconMode, 60, 890);
-        snprintf(buf, sizeof(buf), "Input Tester - Slot %d (Player %d)", tester.selectedSlot + 1, tester.selectedSlot + 1);
+        snprintf(buf, sizeof(buf), tr("Input Tester - Slot %d (Player %d)"), tester.selectedSlot + 1, tester.selectedSlot + 1);
         draw_text(scene, buf, fontCardTitle, 120, 912, COLOR_WHITE);
         draw_text(scene, "Waiting for controller connection on this slot...", fontFooter, 120, 938, Color{ 220, 80, 60 });
 
@@ -927,18 +930,18 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
 
     // Left Stick Info Text
     int textX = lsX + 195;
-    snprintf(buf, sizeof(buf), "X: %d  (%+d%%)", rawLX, (lDevX * 100) / 128);
+    snprintf(buf, sizeof(buf), tr("X: %d  (%+d%%)"), rawLX, (lDevX * 100) / 128);
     draw_text(scene, buf, fontCardDesc, textX, lsY + 85, COLOR_WHITE);
 
-    snprintf(buf, sizeof(buf), "Y: %d  (%+d%%)", rawLY, (lDevY * 100) / 128);
+    snprintf(buf, sizeof(buf), tr("Y: %d  (%+d%%)"), rawLY, (lDevY * 100) / 128);
     draw_text(scene, buf, fontCardDesc, textX, lsY + 115, COLOR_WHITE);
 
-    snprintf(buf, sizeof(buf), "Deadzone: %s (val: %d)",
+    snprintf(buf, sizeof(buf), tr("Deadzone: %s (val: %d)"),
              ConfigManager::DEADZONE_OPTIONS[cfg.deadzone_index].c_str(), deadzone_val);
     draw_text(scene, buf, fontCardDesc, textX, lsY + 145, COLOR_TEXT_DIM);
 
     bool l3Pressed = (padData.buttons & ORBIS_PAD_BUTTON_L3) != 0;
-    snprintf(buf, sizeof(buf), "L3 Click: %s", l3Pressed ? "PRESSED" : "Released");
+    snprintf(buf, sizeof(buf), tr("L3 Click: %s"), l3Pressed ? tr("PRESSED") : tr("Released"));
     draw_text(scene, buf, fontCardDesc, textX, lsY + 175, l3Pressed ? COLOR_BLUE_BRIGHT : COLOR_TEXT_DIM);
 
     draw_text(scene, lInDeadzone ? "Output: IDLE (In Deadzone)" : "Output: ACTIVE INPUT",
@@ -984,18 +987,18 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
 
     // Right Stick Info Text
     int rTextX = rsX + 195;
-    snprintf(buf, sizeof(buf), "X: %d  (%+d%%)", rawRX, (rDevX * 100) / 128);
+    snprintf(buf, sizeof(buf), tr("X: %d  (%+d%%)"), rawRX, (rDevX * 100) / 128);
     draw_text(scene, buf, fontCardDesc, rTextX, rsY + 85, COLOR_WHITE);
 
-    snprintf(buf, sizeof(buf), "Y: %d  (%+d%%)", rawRY, (rDevY * 100) / 128);
+    snprintf(buf, sizeof(buf), tr("Y: %d  (%+d%%)"), rawRY, (rDevY * 100) / 128);
     draw_text(scene, buf, fontCardDesc, rTextX, rsY + 115, COLOR_WHITE);
 
-    snprintf(buf, sizeof(buf), "Deadzone: %s (val: %d)",
+    snprintf(buf, sizeof(buf), tr("Deadzone: %s (val: %d)"),
              ConfigManager::DEADZONE_OPTIONS[cfg.deadzone_index].c_str(), deadzone_val);
     draw_text(scene, buf, fontCardDesc, rTextX, rsY + 145, COLOR_TEXT_DIM);
 
     bool r3Pressed = (padData.buttons & ORBIS_PAD_BUTTON_R3) != 0;
-    snprintf(buf, sizeof(buf), "R3 Click: %s", r3Pressed ? "PRESSED" : "Released");
+    snprintf(buf, sizeof(buf), tr("R3 Click: %s"), r3Pressed ? tr("PRESSED") : tr("Released"));
     draw_text(scene, buf, fontCardDesc, rTextX, rsY + 175, r3Pressed ? COLOR_BLUE_BRIGHT : COLOR_TEXT_DIM);
 
     draw_text(scene, rInDeadzone ? "Output: IDLE (In Deadzone)" : "Output: ACTIVE INPUT",
@@ -1024,7 +1027,7 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
     int ltBarW = 390;
     int ltBarH = 20;
 
-    snprintf(buf, sizeof(buf), "LT: %d / 255 (%d%%)%s", rawLT, (rawLT * 100) / 255, l2Btn ? " [CLICK]" : "");
+    snprintf(buf, sizeof(buf), tr("LT: %d / 255 (%d%%)%s"), rawLT, (rawLT * 100) / 255, l2Btn ? tr(" [CLICK]") : "");
     draw_text(scene, buf, fontCardDesc, ltBarX, trigY + 84, l2Btn ? COLOR_BLUE_BRIGHT : COLOR_WHITE);
 
     draw_rounded_rect(scene, ltBarX, ltBarY, ltBarW, ltBarH, 4, Color{ 18, 30, 48 });
@@ -1051,7 +1054,7 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
     int rtBarW = 390;
     int rtBarH = 20;
 
-    snprintf(buf, sizeof(buf), "RT: %d / 255 (%d%%)%s", rawRT, (rawRT * 100) / 255, r2Btn ? " [CLICK]" : "");
+    snprintf(buf, sizeof(buf), tr("RT: %d / 255 (%d%%)%s"), rawRT, (rawRT * 100) / 255, r2Btn ? tr(" [CLICK]") : "");
     draw_text(scene, buf, fontCardDesc, rtBarX, trigY + 84, r2Btn ? COLOR_BLUE_BRIGHT : COLOR_WHITE);
 
     draw_rounded_rect(scene, rtBarX, rtBarY, rtBarW, rtBarH, 4, Color{ 18, 30, 48 });
@@ -1111,11 +1114,11 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
         draw_rounded_rect(scene, calX + 30, calY + 68, 495, 16, 4, Color{ 18, 30, 48 });
         draw_rounded_rect(scene, calX + 30, calY + 68, progressW, 16, 4, COLOR_BLUE_MAIN);
 
-        snprintf(buf, sizeof(buf), "Sampling rest drift: %d%%  (Max noise: %d)",
+        snprintf(buf, sizeof(buf), tr("Sampling rest drift: %d%%  (Max noise: %d)"),
                  (tester.calib.currentFrame * 100) / tester.calib.totalFrames, tester.calib.maxNoise);
         draw_text(scene, buf, fontCardDesc, calX + 30, calY + 124, COLOR_BLUE_BRIGHT);
     } else if (tester.calib.completed) {
-        snprintf(buf, sizeof(buf), "Drift: %d -> Recommended Deadzone: %s",
+        snprintf(buf, sizeof(buf), tr("Drift: %d -> Recommended Deadzone: %s"),
                  tester.calib.maxNoise, ConfigManager::DEADZONE_OPTIONS[tester.calib.suggestedIndex].c_str());
         draw_text(scene, buf, fontCardDesc, calX + 30, calY + 86, COLOR_WHITE);
 
@@ -1133,7 +1136,7 @@ void UI::render_tester(Scene2D* scene, const AppConfig& cfg, const OrbisPadData&
     scene->DrawRectangle(60, 865, 1800, 2, COLOR_DIVIDER);
 
     draw_image(scene, iconMode, 60, 890);
-    snprintf(buf, sizeof(buf), "Input Tester - Slot %d (Player %d)", tester.selectedSlot + 1, tester.selectedSlot + 1);
+    snprintf(buf, sizeof(buf), tr("Input Tester - Slot %d (Player %d)"), tester.selectedSlot + 1, tester.selectedSlot + 1);
     draw_text(scene, buf, fontCardTitle, 120, 912, COLOR_WHITE);
 
     if (tester.testMode) {
@@ -1176,15 +1179,15 @@ void UI::render_remap(Scene2D* scene, const HidStatus& status, const HidProfile&
     draw_image(scene, iconRemap, CARD_X + 20, 135 + (88 - iconRemap.height) / 2);
 
     char devTitle[128];
-    snprintf(devTitle, sizeof(devTitle), "Generic HID: %s", status.name.c_str());
+    snprintf(devTitle, sizeof(devTitle), tr("Generic HID: %s"), status.name.c_str());
     draw_text(scene, devTitle, fontCardTitle, CARD_X + 75, 168, COLOR_WHITE);
 
     char devSub[256];
     if (status.player_slot > 0 && !status.user_name.empty()) {
-        snprintf(devSub, sizeof(devSub), "Player %d (%s)   •   Hardware: VID 0x%04X | PID 0x%04X   •   Profile: %04X_%04X.ini",
+        snprintf(devSub, sizeof(devSub), tr("Player %d (%s)   •   Hardware: VID 0x%04X | PID 0x%04X   •   Profile: %04X_%04X.ini"),
                  status.player_slot, status.user_name.c_str(), status.vid, status.pid, status.vid, status.pid);
     } else {
-        snprintf(devSub, sizeof(devSub), "Hardware: VID 0x%04X | PID 0x%04X   •   Buttons: %d   •   Profile: %04X_%04X.ini",
+        snprintf(devSub, sizeof(devSub), tr("Hardware: VID 0x%04X | PID 0x%04X   •   Buttons: %d   •   Profile: %04X_%04X.ini"),
                  status.vid, status.pid, status.nbuttons, status.vid, status.pid);
     }
     draw_text(scene, devSub, fontCardDesc, CARD_X + 75, 198, COLOR_TEXT_DIM);
@@ -1265,9 +1268,9 @@ void UI::render_remap(Scene2D* scene, const HidStatus& status, const HidProfile&
         int assigned = profile.get_assigned_button(i);
         char btnLabel[32];
         if (assigned == 0) {
-            snprintf(btnLabel, sizeof(btnLabel), "None");
+            snprintf(btnLabel, sizeof(btnLabel), tr("None"));
         } else {
-            snprintf(btnLabel, sizeof(btnLabel), "Button %d", assigned);
+            snprintf(btnLabel, sizeof(btnLabel), tr("Button %d"), assigned);
         }
 
         int pillW = 180;
@@ -1312,8 +1315,8 @@ void UI::render_remap(Scene2D* scene, const HidStatus& status, const HidProfile&
         draw_image(scene, btnR3, 980, 897);
         draw_text(scene, "Test Mode", fontFooter, 1025, 922, COLOR_BLUE_BRIGHT);
 
-        draw_image(scene, btnCross, 1145, 897);
-        draw_text(scene, "Save", fontFooter, 1190, 922, COLOR_BLUE_BRIGHT);
+        draw_image(scene, btnCross, 1120, 897);
+        draw_text(scene, "Save", fontFooter, 1165, 922, COLOR_BLUE_BRIGHT);
 
         draw_image(scene, btnSquare, 1260, 897);
         draw_text(scene, "Defaults", fontFooter, 1305, 922, COLOR_TEXT_DIM);
@@ -1404,9 +1407,9 @@ void UI::render_dualsense(Scene2D* scene, const AppConfig& cfg, int selectedCard
 
     char volStr[32];
     if (cfg.ds_speaker_volume <= 0) {
-        snprintf(volStr, sizeof(volStr), "0%% (Muted)");
+        snprintf(volStr, sizeof(volStr), tr("0%% (Muted)"));
     } else {
-        snprintf(volStr, sizeof(volStr), "%d%%", cfg.ds_speaker_volume);
+        snprintf(volStr, sizeof(volStr), tr("%d%%"), cfg.ds_speaker_volume);
     }
     cardValues[6] = volStr;
 
@@ -1513,9 +1516,9 @@ void UI::render_dualsense(Scene2D* scene, const AppConfig& cfg, int selectedCard
     draw_image(scene, btnPs, BOX_X + 24, BOX_Y + 22);
     char dsHeader[64];
     if (status.devices.size() > 1) {
-        snprintf(dsHeader, sizeof(dsHeader), "DualSense (%d Active)", (int)status.devices.size());
+        snprintf(dsHeader, sizeof(dsHeader), tr("DualSense (%d Active)"), (int)status.devices.size());
     } else {
-        snprintf(dsHeader, sizeof(dsHeader), "DualSense Wireless");
+        snprintf(dsHeader, sizeof(dsHeader), tr("DualSense Wireless"));
     }
     draw_text(scene, dsHeader, fontCardTitle, BOX_X + 76, BOX_Y + 40, COLOR_WHITE);
     draw_text(scene, "Live Hardware Status via Bluetooth", fontCardDesc, BOX_X + 76, BOX_Y + 62, COLOR_BLUE_BRIGHT);
@@ -1537,7 +1540,7 @@ void UI::render_dualsense(Scene2D* scene, const AppConfig& cfg, int selectedCard
             // Slot badge circle
             draw_circle(scene, BOX_X + 46, itemY + 30, 14, COLOR_BLUE_MAIN);
             char pStr[8];
-            snprintf(pStr, sizeof(pStr), "P%d", dev.player_slot);
+            snprintf(pStr, sizeof(pStr), tr("P%d"), dev.player_slot);
             draw_text_centered(scene, pStr, fontCardTitle, BOX_X + 46, itemY + 37, COLOR_WHITE);
 
             // User / MAC
@@ -1545,12 +1548,12 @@ void UI::render_dualsense(Scene2D* scene, const AppConfig& cfg, int selectedCard
             draw_text(scene, uName, fontCardTitle, BOX_X + 74, itemY + 32, COLOR_WHITE);
 
             char macStr[64];
-            snprintf(macStr, sizeof(macStr), "MAC: %s [%s]", dev.mac.c_str(), dev.extended_mode ? "0x31" : "0x01");
+            snprintf(macStr, sizeof(macStr), tr("MAC: %s [%s]"), dev.mac.c_str(), dev.extended_mode ? "0x31" : "0x01");
             draw_text(scene, macStr, fontCardDesc, BOX_X + 74, itemY + 54, COLOR_TEXT_DIM);
 
             // Battery % & Charging
             char bStr[32];
-            snprintf(bStr, sizeof(bStr), "%d%%%s", dev.battery_pct, dev.battery_charging ? " [Chg]" : "");
+            snprintf(bStr, sizeof(bStr), tr("%d%%%s"), dev.battery_pct, dev.battery_charging ? tr(" [Chg]") : "");
             draw_text(scene, bStr, fontCardDesc, BOX_X + BOX_W - 130, itemY + 32, dev.battery_charging ? Color{ 0, 255, 200 } : COLOR_BLUE_BRIGHT);
 
             // Battery Bar
@@ -1577,7 +1580,7 @@ void UI::render_dualsense(Scene2D* scene, const AppConfig& cfg, int selectedCard
         // 2. Battery Meter
         draw_text(scene, "Battery Level:", fontCardTitle, BOX_X + 30, BOX_Y + 150, COLOR_WHITE);
         char battStr[64];
-        snprintf(battStr, sizeof(battStr), "%d%%%s", status.battery_pct, status.battery_charging ? " [Charging]" : "");
+        snprintf(battStr, sizeof(battStr), tr("%d%%%s"), status.battery_pct, status.battery_charging ? tr(" [Charging]") : "");
         draw_text(scene, battStr, fontCardTitle, BOX_X + BOX_W - 170, BOX_Y + 150, status.battery_charging ? Color{ 0, 255, 200 } : COLOR_BLUE_BRIGHT);
 
         int barX = BOX_X + 30;
@@ -1610,7 +1613,7 @@ void UI::render_dualsense(Scene2D* scene, const AppConfig& cfg, int selectedCard
         draw_text(scene, userDisplay, fontCardTitle, BOX_X + 30, BOX_Y + 280, COLOR_BLUE_BRIGHT);
 
         char slotDisplay[64];
-        snprintf(slotDisplay, sizeof(slotDisplay), "Virtual Slot: %d (Player %d)", status.player_slot, status.player_slot);
+        snprintf(slotDisplay, sizeof(slotDisplay), tr("Virtual Slot: %d (Player %d)"), status.player_slot, status.player_slot);
         draw_text(scene, slotDisplay, fontCardDesc, BOX_X + 30, BOX_Y + 304, COLOR_TEXT_DIM);
 
         // Divider 3
