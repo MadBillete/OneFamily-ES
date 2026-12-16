@@ -675,6 +675,13 @@ int vpad_get_assigned_slot(void) {
     return s_assigned_slot;
 }
 
+const char* vpad_get_slot_user(int slot) {
+    if (slot >= 0 && slot < VPAD_MAX_SLOTS && g_slots[slot].active && g_slots[slot].assigned_username[0] != '\0') {
+        return g_slots[slot].assigned_username;
+    }
+    return "None";
+}
+
 const char* vpad_get_assigned_user(void) {
     return s_assigned_username;
 }
@@ -1232,9 +1239,9 @@ void vpad_poll_rumble(void) {
                 } else if (g_slots[i].source == VPAD_SOURCE_USB) {
                     if (g_daemon_config.enable_rumble || (lg == 0 && sm == 0)) {
                         if (g_rumble_cb) {
-                            g_rumble_cb(lg, sm);
+                            g_rumble_cb(i, lg, sm);
                         } else {
-                            usb_driver_send_rumble(lg, sm);
+                            usb_driver_send_rumble_vslot(i, lg, sm);
                         }
                     }
                 }

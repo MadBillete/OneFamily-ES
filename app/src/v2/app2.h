@@ -50,6 +50,8 @@ public:
     void debug_tested(uint32_t bits, bool testMode_) { tested = bits; testMode = testMode_; }
     AppPrefs prefs;
     int homeSel, panelSel, mapSel, setSel;
+    int usbSel; // multi-USB: which of the daemon's USB pads Inicio / Mapeo describe
+    void apply_usb_selection();
     int mapSec, botRow, tpRow, profSel, activeProf; bool mapIn;
     int rumbleFrames, rumblePhase;
     bool calibActive, calibDone; int calibFrame, calibNoise, calibSuggest;

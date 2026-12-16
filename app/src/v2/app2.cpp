@@ -7,7 +7,7 @@
 #include <math.h>
 #include <algorithm>
 
-#define APP_VERSION "2.3.1"
+#define APP_VERSION "2.4-beta1"
 #define BASE_VERSION "1.2.4-beta2"
 
 enum { G_CROSS = 0, G_CIRCLE, G_SQUARE, G_TRIANGLE, G_PILL, G_DPAD, G_DPAD_UD, G_DPAD_LR };
@@ -18,7 +18,7 @@ static const int OPTIONS_HOLD_FRAMES = 60;
 
 // ---------------------------------------------------------------------------
 App2::App2(ConfigManager& cfg, const FontSet& fonts, const AppHooks& h)
-    : readStatusFromDisk(true), tab(T_HOME), homeSel(0), panelSel(0), mapSel(0), setSel(0),
+    : readStatusFromDisk(true), tab(T_HOME), homeSel(0), panelSel(0), mapSel(0), setSel(0), usbSel(0),
       rumbleFrames(0), rumblePhase(0), calibActive(false), calibDone(false), calibFrame(0), calibNoise(0), calibSuggest(0),
       cfgMgr(cfg), F(fonts), hooks(h), fam(PF_NOVA), daemonPad(false), nativePad(false), hasHid(false), hasDualSense(false),
       frame(0), prevButtons(0), debugHeld(0), activeSlot(0), stickRepeat(0), stickNavPrev(0),
@@ -52,6 +52,19 @@ void App2::stop_rumble() {
         rumblePhase = 0;
         if (hooks.vibrate) hooks.vibrate(-1, 0, 0);
     }
+}
+
+// Multi-USB: onefamily.status describes the first USB pad; when several are claimed, show the
+// one picked with Triangle on Inicio instead.
+void App2::apply_usb_selection() {
+    if (status.usb.size() < 2) { usbSel = 0; return; }
+    if (usbSel >= (int)status.usb.size()) usbSel = 0;
+    const UsbPadInfo& u = status.usb[usbSel];
+    status.type = u.type;
+    status.vid = u.vid;
+    status.pid = u.pid;
+    status.name = u.name;
+    status.player_slot = u.player_slot;
 }
 
 void App2::detect() {
@@ -104,7 +117,7 @@ int App2::map_rows() const {
     int m = map_mode();
     return (m == 2 ? ACT_COUNT : (m == 1 ? RM_SRC_COUNT : 0)) + 2;
 }
-int App2::settings_rows() const { return 7 + (hasDualSense ? 9 : 0); }
+int App2::settings_rows() const { return 8 + (hasDualSense ? 9 : 0); }
 
 PadVisual App2::visual(const PadSlotIn& p) const {
     PadVisual v;
@@ -121,7 +134,7 @@ PadVisual App2::visual(const PadSlotIn& p) const {
 bool App2::update(const PadSlotIn in[4]) {
     frame++;
     memcpy(slots, in, sizeof(slots));
-    if (readStatusFromDisk && frame % 20 == 1) HidProfile::read_status(status);
+    if (readStatusFromDisk && frame % 20 == 1) { HidProfile::read_status(status); apply_usb_selection(); }
     for (int i = 0; i < 4; i++) {
         if (!slots[i].connected) { motionLive[i] = false; continue; }
         bool changed = false;
@@ -249,6 +262,15 @@ void App2::handle_tab(uint32_t jp, const PadSlotIn& pad) {
             } else {
                 say(L("Solo se pueden identificar mandos conectados por USB o receptor", "Only USB / dongle pads can be identified"));
             }
+        }
+        if ((jp & B_TRIANGLE) && status.usb.size() >= 2) {
+            usbSel = (usbSel + 1) % (int)status.usb.size();
+            HidProfile::read_status(status);
+            apply_usb_selection();
+            detect();
+            char b[96];
+            snprintf(b, sizeof(b), L("Mostrando mando USB %d de %d", "Showing USB pad %d of %d"), usbSel + 1, (int)status.usb.size());
+            say(b);
         }
         if ((jp & B_SQUARE) && daemonPad) {
             prefs.set_override(status.vid, status.pid, -1);
@@ -388,21 +410,22 @@ void App2::handle_tab(uint32_t jp, const PadSlotIn& pad) {
                 case 3: c.swap_index ^= 1; cfgCh = true; break;
                 case 4: c.switch_index ^= 1; cfgCh = true; break;
                 case 5: c.notifications_index ^= 1; cfgCh = true; break;
-                case 6: break;
-                case 7: cfgCh = step(c.ds_lightbar_mode, dir, (int)ConfigManager::DS_LIGHTBAR_OPTIONS.size()); break;
-                case 8: cfgCh = step(c.ds_lightbar_color, dir, (int)ConfigManager::DS_COLOR_OPTIONS.size()); break;
-                case 9: cfgCh = step(c.ds_brightness, dir, (int)ConfigManager::DS_BRIGHTNESS_OPTIONS.size()); break;
-                case 10: cfgCh = step(c.ds_trigger_mode, dir, (int)ConfigManager::DS_TRIGGER_OPTIONS.size()); break;
-                case 11: cfgCh = step(c.ds_trigger_target, dir, (int)ConfigManager::DS_TRIGGER_TARGET_OPTIONS.size()); break;
-                case 12: cfgCh = step(c.ds_player_leds, dir, (int)ConfigManager::DS_PLAYER_LEDS_OPTIONS.size()); break;
-                case 13: c.ds_speaker_volume = std::max(0, std::min(100, c.ds_speaker_volume + dir * 5)); cfgCh = true; break;
-                case 14: c.ds_mute_action ^= 1; cfgCh = true; break;
-                case 15: c.ds_bt_mode ^= 1; cfgCh = true; break;
+                case 6: c.multi_usb ^= 1; cfgCh = true; break;
+                case 7: break;
+                case 8: cfgCh = step(c.ds_lightbar_mode, dir, (int)ConfigManager::DS_LIGHTBAR_OPTIONS.size()); break;
+                case 9: cfgCh = step(c.ds_lightbar_color, dir, (int)ConfigManager::DS_COLOR_OPTIONS.size()); break;
+                case 10: cfgCh = step(c.ds_brightness, dir, (int)ConfigManager::DS_BRIGHTNESS_OPTIONS.size()); break;
+                case 11: cfgCh = step(c.ds_trigger_mode, dir, (int)ConfigManager::DS_TRIGGER_OPTIONS.size()); break;
+                case 12: cfgCh = step(c.ds_trigger_target, dir, (int)ConfigManager::DS_TRIGGER_TARGET_OPTIONS.size()); break;
+                case 13: cfgCh = step(c.ds_player_leds, dir, (int)ConfigManager::DS_PLAYER_LEDS_OPTIONS.size()); break;
+                case 14: c.ds_speaker_volume = std::max(0, std::min(100, c.ds_speaker_volume + dir * 5)); cfgCh = true; break;
+                case 15: c.ds_mute_action ^= 1; cfgCh = true; break;
+                case 16: c.ds_bt_mode ^= 1; cfgCh = true; break;
             }
             if (cfgCh) save_cfg();
             if (prefCh) { prefs.save(); detect(); }
         }
-        if ((jp & B_CROSS) && setSel == 6) {
+        if ((jp & B_CROSS) && setSel == 7) {
             bool ok = hooks.reinstall ? hooks.reinstall() : false;
             say(ok ? L("OneFamily reinstalado en /data/payloads", "OneFamily reinstalled to /data/payloads")
                    : L("No se pudo reinstalar", "Reinstall failed"));
@@ -480,6 +503,7 @@ void App2::hints(Canvas& cv) {
                 h.push_back(Hint{ G_CROSS, NULL, L("Es mi mando", "This is my pad") });
                 h.push_back(Hint{ G_SQUARE, NULL, L("Automático", "Automatic") });
             }
+            if (status.usb.size() >= 2) h.push_back(Hint{ G_TRIANGLE, NULL, L("Otro mando USB", "Next USB pad") });
             break;
         case T_PANEL:
             h.push_back(Hint{ G_DPAD, NULL, L("Ajustar", "Adjust") });
@@ -519,7 +543,7 @@ void App2::hints(Canvas& cv) {
             break;
         default:
             h.push_back(Hint{ G_DPAD, NULL, L("Elegir y cambiar", "Select and change") });
-            if (setSel == 6) h.push_back(Hint{ G_CROSS, NULL, L("Reinstalar", "Reinstall") });
+            if (setSel == 7) h.push_back(Hint{ G_CROSS, NULL, L("Reinstalar", "Reinstall") });
             break;
         }
         if (!(tab == T_MAP && mapIn) && !(tab == T_TEST && lightIn)) {
@@ -682,6 +706,12 @@ void App2::draw_home(Canvas& cv) {
         bool orig = !daemonPad;
         chip(cv, cxp, cyp, orig ? L("Original Sony", "Genuine Sony") : L("Genérico / clon", "Generic / clone"),
              orig ? col_mix(pal.surface, pal.accent, 0.2f) : col_mix(pal.surface, pal.warn, 0.2f), orig ? pal.accent : pal.warn, &cw);
+        cxp += cw + 10;
+    }
+    if (daemonPad && status.usb.size() >= 2) {
+        char b[48];
+        snprintf(b, sizeof(b), L("Mando USB %d de %d", "USB pad %d of %d"), usbSel + 1, (int)status.usb.size());
+        chip(cv, cxp, cyp, b, col_mix(pal.surface, pal.accent, 0.2f), pal.accent, &cw);
         cxp += cw + 10;
     }
     if (daemonPad && prefs.get_override(status.vid, status.pid) >= 0)
@@ -1401,6 +1431,7 @@ void App2::draw_settings(Canvas& cv) {
     rows.push_back(Row{ L("MANDOS", "PADS"), L("Intercambiar gatillos y bumpers", "Swap triggers and bumpers"), tr(ConfigManager::SWAP_OPTIONS[c.swap_index]), false });
     rows.push_back(Row{ NULL, L("Botones de Nintendo", "Nintendo buttons"), tr(ConfigManager::SWITCH_OPTIONS[c.switch_index]), false });
     rows.push_back(Row{ NULL, L("Notificaciones", "Notifications"), tr(ConfigManager::NOTIFICATIONS_OPTIONS[c.notifications_index]), false });
+    rows.push_back(Row{ NULL, L("Varios mandos USB a la vez", "Several USB pads at once"), c.multi_usb ? L("Activado", "On") : L("Desactivado", "Off"), false });
     rows.push_back(Row{ NULL, L("Reinstalar OneFamily", "Reinstall OneFamily"), L("Pulsa ✕", "Press ✕"), true });
     if (hasDualSense) {
         char vol[24]; snprintf(vol, sizeof(vol), "%d%%", c.ds_speaker_volume);
@@ -1488,7 +1519,7 @@ static inline void fnvs(uint64_t& h, const std::string& s) { fnv(h, s.data(), s.
 
 uint64_t App2::visual_key() const {
     uint64_t h = static_key();
-    int v[] = { tab, homeSel, panelSel, mapSel, setSel, prefs.lang, prefs.theme, prefs.dark, (int)fam, daemonPad, nativePad,
+    int v[] = { tab, homeSel, usbSel, (int)status.usb.size(), panelSel, mapSel, setSel, prefs.lang, prefs.theme, prefs.dark, (int)fam, daemonPad, nativePad,
                 hasDualSense, hasHid, (int)status.vid, (int)status.pid, status.player_slot, activeSlot, (int)debugHeld,
                 testMode, (int)tested, optionsHold / 6, rumblePhase, rumbleFrames > 0 ? frame / 3 : -1,
                 calibActive, calibFrame / 6, calibDone, calibSuggest, (int)lang_get(),
@@ -1530,7 +1561,7 @@ uint32_t App2::map_highlight() const {
 
 uint64_t App2::static_key() const {
     uint64_t h = 1469598103934665603ULL;
-    int v[] = { tab, homeSel, panelSel, mapSel, setSel, prefs.lang, prefs.theme, prefs.dark, (int)fam, daemonPad, nativePad,
+    int v[] = { tab, homeSel, usbSel, (int)status.usb.size(), panelSel, mapSel, setSel, prefs.lang, prefs.theme, prefs.dark, (int)fam, daemonPad, nativePad,
                 hasDualSense, hasHid, (int)status.vid, (int)status.pid, status.player_slot, activeSlot,
                 testMode, (int)tested, calibDone, (int)lang_get(), remap.dirty, (int)remapVid, (int)remapPid,
                 slots[0].connected, slots[1].connected, slots[2].connected, slots[3].connected, motionLive[0], motionLive[1], motionLive[2], motionLive[3],

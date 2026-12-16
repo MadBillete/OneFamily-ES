@@ -2,6 +2,13 @@
 
 Todas las versiones parten de OneFamily v1.2.4-beta2 (rama `dev` de [ChiricoG/OneFamily](https://github.com/ChiricoG/OneFamily), commit `3204427`).
 
+## v2.4-beta1 (prueba)
+- **Varios mandos USB a la vez** (hasta 4): cada mando USB o receptor 2.4G recibe su propio mando virtual y su propio jugador, como ya pasaba con los DualSense por Bluetooth. Cambio en el daemon de OneFamily (`usb_driver.c`, `generic_hid.c`, `translator.c`, `vpad.c`).
+- La vibración de cada juego va al mando correcto; la prueba de vibración de la app hace vibrar todos los mandos USB.
+- Inicio: con dos o más mandos USB, △ cambia el mando que se muestra (y el que se edita en Mapeo).
+- Ajustes: nueva opción **Varios mandos USB a la vez** (Activado por defecto). Desactivada, el daemon vuelve a usar un solo mando USB como antes.
+- Primera versión en la que el daemon se compila desde el código fuente en lugar de usar el binario incluido por ChiricoG.
+
 ## v2.3.1
 - La app pasa a llamarse **OneFamily ES** para que el protagonismo sea de OneFamily. MadBillete aparece como autor del mod en el pie de página y en Créditos.
 

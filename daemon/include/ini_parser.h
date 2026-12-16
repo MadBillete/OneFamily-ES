@@ -59,6 +59,7 @@ typedef struct {
     int                 enable_rumble;          // 1 = enabled (default), 0 = disabled
     int                 enable_homebrew;        // 1 = enabled (default), 0 = disabled (retail games only)
     int                 disable_speaker;        // 0 = enabled (default), 1 = mute DS4 USB speaker (Issue #109)
+    int                 multi_usb;              // OneFamily ES: 1 = claim several USB pads at once (default), 0 = only one
 
     // [Deadzone]
     uint8_t             stick_deadzone;         // 0-127 (default: 15 ~12%)

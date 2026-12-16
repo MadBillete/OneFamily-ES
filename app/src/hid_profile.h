@@ -16,6 +16,16 @@ struct DualSenseDeviceInfo {
     DualSenseDeviceInfo() : slot(1), player_slot(1), user_name("Player 1"), mac(""), battery_pct(100), battery_charging(false), extended_mode(true) {}
 };
 
+// OneFamily ES multi-USB: one entry per USB pad claimed by the daemon (usb_N_* keys)
+struct UsbPadInfo {
+    std::string type;
+    uint16_t vid;
+    uint16_t pid;
+    std::string name;
+    int player_slot;
+    UsbPadInfo() : type("none"), vid(0), pid(0), name("Unknown"), player_slot(1) {}
+};
+
 struct HidStatus {
     bool connected;
     std::string type;
@@ -30,6 +40,7 @@ struct HidStatus {
     bool extended_mode;
     int device_count;
     std::vector<DualSenseDeviceInfo> devices;
+    std::vector<UsbPadInfo> usb;
 
     HidStatus() : connected(false), type("none"), vid(0), pid(0), name("Unknown"),
                   nbuttons(16), player_slot(1), user_name("Player 1"), battery_pct(100),

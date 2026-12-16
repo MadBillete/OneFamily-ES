@@ -101,9 +101,21 @@ typedef struct {
     uint8_t rid;
 } hid_globals;
 
-static GenericHidContext s_ctx;
-static GenericPadState   s_state;
-static int               s_configured = 0;
+/* Multi-USB (OneFamily ES): one parser context per claimed USB pad.
+ * usb_driver selects the active one with generic_hid_select() before each call. */
+typedef struct {
+    GenericHidContext ctx;
+    GenericPadState   state;
+    int               configured;
+} GenericHidSlot;
+
+static GenericHidSlot  s_gh_slots[GENERIC_HID_MAX_SLOTS];
+static GenericHidSlot *s_gh = &s_gh_slots[0];
+
+void generic_hid_select(int idx) {
+    if (idx < 0 || idx >= GENERIC_HID_MAX_SLOTS) idx = 0;
+    s_gh = &s_gh_slots[idx];
+}
 
 /* ---- Descriptor Parsing ---- */
 
@@ -720,17 +732,17 @@ int generic_hid_detect(libusb_device* dev, DetectedController* out) {
 
 int generic_hid_setup(libusb_device_handle* h, uint16_t vid, uint16_t pid, uint8_t iface,
                       int (*ctrl_transfer)(libusb_device_handle*, uint8_t, uint8_t, uint16_t, uint16_t, unsigned char*, uint16_t, uint32_t)) {
-    memset(&s_ctx, 0, sizeof(s_ctx));
-    memset(&s_state, 0, sizeof(s_state));
-    s_state.lx = s_state.ly = s_state.rx = s_state.ry = 128;
-    s_configured = 0;
-    s_ctx.vid = vid;
-    s_ctx.pid = pid;
+    memset(&s_gh->ctx, 0, sizeof(s_gh->ctx));
+    memset(&s_gh->state, 0, sizeof(s_gh->state));
+    s_gh->state.lx = s_gh->state.ly = s_gh->state.rx = s_gh->state.ry = 128;
+    s_gh->configured = 0;
+    s_gh->ctx.vid = vid;
+    s_gh->ctx.pid = pid;
 
     // Check for builtin profile first: if device has a known layout, avoid crashing EP0
     int has_builtin = has_builtin_map(vid, pid);
     if (has_builtin) {
-        s_ctx.is_gamepad = 1;
+        s_gh->ctx.is_gamepad = 1;
     }
 
     static uint8_t report_desc[256];
@@ -756,25 +768,25 @@ int generic_hid_setup(libusb_device_handle* h, uint16_t vid, uint16_t pid, uint8
     }
 
     if (desc_len > 0) {
-        if (!parse_descriptor(&s_ctx, report_desc, desc_len)) {
+        if (!parse_descriptor(&s_gh->ctx, report_desc, desc_len)) {
             daemon_log(LOG_LEVEL_WARN, "Generic HID (0x%04X:0x%04X): malformed report descriptor (%d bytes)", vid, pid, desc_len);
         } else {
             daemon_log(LOG_LEVEL_INFO, "Generic HID (0x%04X:0x%04X): parsed %d buttons, axes: X=%d Y=%d Z=%d RX=%d RY=%d RZ=%d HAT=%d",
-                       vid, pid, s_ctx.nbuttons,
-                       s_ctx.axis[AX_X].present, s_ctx.axis[AX_Y].present, s_ctx.axis[AX_Z].present,
-                       s_ctx.axis[AX_RX].present, s_ctx.axis[AX_RY].present, s_ctx.axis[AX_RZ].present,
-                       s_ctx.axis[AX_HAT].present);
-            if (s_ctx.out_present) {
+                       vid, pid, s_gh->ctx.nbuttons,
+                       s_gh->ctx.axis[AX_X].present, s_gh->ctx.axis[AX_Y].present, s_gh->ctx.axis[AX_Z].present,
+                       s_gh->ctx.axis[AX_RX].present, s_gh->ctx.axis[AX_RY].present, s_gh->ctx.axis[AX_RZ].present,
+                       s_gh->ctx.axis[AX_HAT].present);
+            if (s_gh->ctx.out_present) {
                 daemon_log(LOG_LEVEL_INFO, "Generic HID (0x%04X:0x%04X): discovered Output Report (rid=0x%02X, has_id=%d, bits=%u, data_off=%u, field_bits=%u)",
-                           vid, pid, s_ctx.out_rid, s_ctx.out_has_ids, s_ctx.out_bits, s_ctx.out_data_bit_off, s_ctx.out_field_size);
+                           vid, pid, s_gh->ctx.out_rid, s_gh->ctx.out_has_ids, s_gh->ctx.out_bits, s_gh->ctx.out_data_bit_off, s_gh->ctx.out_field_size);
             }
-            s_configured = 1;
+            s_gh->configured = 1;
 
             int has_axes = 0;
             for (int a = 0; a < AX_N; a++) {
-                if (s_ctx.axis[a].present) { has_axes = 1; break; }
+                if (s_gh->ctx.axis[a].present) { has_axes = 1; break; }
             }
-            if (s_ctx.nbuttons == 0 && !has_axes) {
+            if (s_gh->ctx.nbuttons == 0 && !has_axes) {
                 daemon_log(LOG_LEVEL_WARN, "Generic HID (0x%04X:0x%04X): device has 0 buttons and 0 axes (idle receiver/non-gamepad) — rejecting claim", vid, pid);
                 return 0;
             }
@@ -792,37 +804,37 @@ int generic_hid_setup(libusb_device_handle* h, uint16_t vid, uint16_t pid, uint8
                        vid, pid, desc_len);
         }
     } else {
-        bool has_directional_control = (s_ctx.axis[AX_X].present && s_ctx.axis[AX_Y].present) || s_ctx.axis[AX_HAT].present;
-        if (!s_ctx.is_gamepad && !has_builtin && !has_directional_control) {
+        bool has_directional_control = (s_gh->ctx.axis[AX_X].present && s_gh->ctx.axis[AX_Y].present) || s_gh->ctx.axis[AX_HAT].present;
+        if (!s_gh->ctx.is_gamepad && !has_builtin && !has_directional_control) {
             daemon_log(LOG_LEVEL_INFO, "Generic HID (0x%04X:0x%04X): non-gamepad HID device (no Gamepad/Joystick collection or directional axes) — rejecting claim",
                        vid, pid);
             return 0;
         }
     }
 
-    default_mapping(&s_ctx);
-    has_builtin = builtin_map(&s_ctx, vid, pid);
-    load_controller_ini(&s_ctx, vid, pid, has_builtin);
+    default_mapping(&s_gh->ctx);
+    has_builtin = builtin_map(&s_gh->ctx, vid, pid);
+    load_controller_ini(&s_gh->ctx, vid, pid, has_builtin);
 
     return 1;
 }
 
 void generic_hid_reset(void) {
-    memset(&s_state, 0, sizeof(s_state));
-    s_state.lx = s_state.ly = s_state.rx = s_state.ry = 128;
+    memset(&s_gh->state, 0, sizeof(s_gh->state));
+    s_gh->state.lx = s_gh->state.ly = s_gh->state.rx = s_gh->state.ry = 128;
 }
 
 int generic_hid_get_nbuttons(void) {
-    return s_ctx.nbuttons > 0 ? s_ctx.nbuttons : 16;
+    return s_gh->ctx.nbuttons > 0 ? s_gh->ctx.nbuttons : 16;
 }
 
 void generic_hid_reload(uint16_t vid, uint16_t pid) {
-    s_ctx.vid = vid;
-    s_ctx.pid = pid;
-    s_ctx.custom_rumble_len = 0;
-    default_mapping(&s_ctx);
-    int has_builtin = builtin_map(&s_ctx, vid, pid);
-    load_controller_ini(&s_ctx, vid, pid, has_builtin);
+    s_gh->ctx.vid = vid;
+    s_gh->ctx.pid = pid;
+    s_gh->ctx.custom_rumble_len = 0;
+    default_mapping(&s_gh->ctx);
+    int has_builtin = builtin_map(&s_gh->ctx, vid, pid);
+    load_controller_ini(&s_gh->ctx, vid, pid, has_builtin);
     daemon_log(LOG_LEVEL_INFO, "Generic HID: reloaded mapping for 0x%04X:0x%04X", vid, pid);
 }
 
@@ -830,7 +842,7 @@ int generic_hid_parse_report(const uint8_t* rx, int len, OrbisPadData* out, cons
     if (!rx || len <= 0 || !out) return 0;
 
     // Discard stale packets from another controller mode (e.g. 20-byte Xbox packet on an 8-byte DirectInput controller)
-    if (s_ctx.in_report_len > 0 && !s_ctx.has_ids && len > s_ctx.in_report_len + 4) {
+    if (s_gh->ctx.in_report_len > 0 && !s_gh->ctx.has_ids && len > s_gh->ctx.in_report_len + 4) {
         return 0;
     }
 
@@ -847,72 +859,72 @@ int generic_hid_parse_report(const uint8_t* rx, int len, OrbisPadData* out, cons
 
     // Dedicated deterministic parsing for Logitech DirectInput gamepads
     // (VID 0x046D: RumblePad 2 USB 0xC218, Cordless 0xC219, Dual Action / F310 0xC216, WingMan 0xC211)
-    if (s_ctx.vid == 0x046D && (s_ctx.pid == 0xC218 || s_ctx.pid == 0xC219 || s_ctx.pid == 0xC216 || s_ctx.pid == 0xC211) && len >= 6) {
-        s_state.lx = rx[0];
-        s_state.ly = rx[1];
-        s_state.rx = rx[2];
-        s_state.ry = rx[3];
+    if (s_gh->ctx.vid == 0x046D && (s_gh->ctx.pid == 0xC218 || s_gh->ctx.pid == 0xC219 || s_gh->ctx.pid == 0xC216 || s_gh->ctx.pid == 0xC211) && len >= 6) {
+        s_gh->state.lx = rx[0];
+        s_gh->state.ly = rx[1];
+        s_gh->state.rx = rx[2];
+        s_gh->state.ry = rx[3];
 
         uint8_t hat = rx[4] & 0x0F;
         uint32_t b = 0;
         if (hat < 8) b |= dirs[hat];
 
         // Buttons 1-4 (Square, Cross, Circle, Triangle) from high nibble of byte 4
-        if (rx[4] & 0x10) b |= s_ctx.button_map[0]; // Button 1 -> Square
-        if (rx[4] & 0x20) b |= s_ctx.button_map[1]; // Button 2 -> Cross
-        if (rx[4] & 0x40) b |= s_ctx.button_map[2]; // Button 3 -> Circle
-        if (rx[4] & 0x80) b |= s_ctx.button_map[3]; // Button 4 -> Triangle
+        if (rx[4] & 0x10) b |= s_gh->ctx.button_map[0]; // Button 1 -> Square
+        if (rx[4] & 0x20) b |= s_gh->ctx.button_map[1]; // Button 2 -> Cross
+        if (rx[4] & 0x40) b |= s_gh->ctx.button_map[2]; // Button 3 -> Circle
+        if (rx[4] & 0x80) b |= s_gh->ctx.button_map[3]; // Button 4 -> Triangle
 
         // Buttons 5-12 (L1, R1, L2, R2, Select, Start, L3, R3) from byte 5
         for (int i = 0; i < 8; i++) {
             if (rx[5] & (1 << i)) {
-                b |= s_ctx.button_map[4 + i];
+                b |= s_gh->ctx.button_map[4 + i];
             }
         }
 
-        s_state.buttons = b;
-        s_state.l2 = (b & DS4_BUTTON_L2) ? 255 : 0;
-        s_state.r2 = (b & DS4_BUTTON_R2) ? 255 : 0;
+        s_gh->state.buttons = b;
+        s_gh->state.l2 = (b & DS4_BUTTON_L2) ? 255 : 0;
+        s_gh->state.r2 = (b & DS4_BUTTON_R2) ? 255 : 0;
 
         uint8_t deadzone = cfg ? cfg->stick_deadzone : 15;
-        out->leftStick.x  = translator_apply_deadzone(s_state.lx, deadzone);
-        out->leftStick.y  = translator_apply_deadzone(s_state.ly, deadzone);
-        out->rightStick.x = translator_apply_deadzone(s_state.rx, deadzone);
-        out->rightStick.y = translator_apply_deadzone(s_state.ry, deadzone);
-        out->analogButtons.l2 = s_state.l2;
-        out->analogButtons.r2 = s_state.r2;
-        out->buttons = s_state.buttons;
+        out->leftStick.x  = translator_apply_deadzone(s_gh->state.lx, deadzone);
+        out->leftStick.y  = translator_apply_deadzone(s_gh->state.ly, deadzone);
+        out->rightStick.x = translator_apply_deadzone(s_gh->state.rx, deadzone);
+        out->rightStick.y = translator_apply_deadzone(s_gh->state.ry, deadzone);
+        out->analogButtons.l2 = s_gh->state.l2;
+        out->analogButtons.r2 = s_gh->state.r2;
+        out->buttons = s_gh->state.buttons;
         out->connected = 1;
         return 1;
     }
 
     // Dedicated deterministic parsing for ShanWan and Betop DirectInput gamepads
     // (VID 0x2563: BSP-G6, PS3/PC Gamepad, Redragon G808; VID 0x20BC: Betop 2585N2, BTP-2185)
-    if ((s_ctx.vid == 0x2563 || s_ctx.vid == 0x20BC) && len >= 6) {
+    if ((s_gh->ctx.vid == 0x2563 || s_gh->ctx.vid == 0x20BC) && len >= 6) {
         // ShanWan and Betop hardware chipsets prepend Report ID (typically 0x01) on standard gamepad reports.
         // Never dynamically condition off on stick axes (e.g. rx[1]), as horizontal stick movements
         // take rx[1] towards 0 or 255 which would incorrectly toggle the report offset.
         int off = (len >= 7 && rx[0] <= 4) ? 1 : 0;
-        s_state.lx = rx[off + 0];
-        s_state.ly = rx[off + 1];
-        s_state.rx = rx[off + 2];
-        s_state.ry = rx[off + 3];
+        s_gh->state.lx = rx[off + 0];
+        s_gh->state.ly = rx[off + 1];
+        s_gh->state.rx = rx[off + 2];
+        s_gh->state.ry = rx[off + 3];
 
         uint8_t hat = rx[off + 4] & 0x0F;
         uint32_t b = 0;
         if (hat < 8) b |= dirs[hat];
 
         // Buttons 1-4 (Square, Cross, Circle, Triangle) from high nibble of byte 4
-        if (rx[off + 4] & 0x10) b |= s_ctx.button_map[0]; // Button 1 -> Square
-        if (rx[off + 4] & 0x20) b |= s_ctx.button_map[1]; // Button 2 -> Cross
-        if (rx[off + 4] & 0x40) b |= s_ctx.button_map[2]; // Button 3 -> Circle
-        if (rx[off + 4] & 0x80) b |= s_ctx.button_map[3]; // Button 4 -> Triangle
+        if (rx[off + 4] & 0x10) b |= s_gh->ctx.button_map[0]; // Button 1 -> Square
+        if (rx[off + 4] & 0x20) b |= s_gh->ctx.button_map[1]; // Button 2 -> Cross
+        if (rx[off + 4] & 0x40) b |= s_gh->ctx.button_map[2]; // Button 3 -> Circle
+        if (rx[off + 4] & 0x80) b |= s_gh->ctx.button_map[3]; // Button 4 -> Triangle
 
         // Buttons 5-12 (L1, R1, L2, R2, Select, Start, L3, R3) from byte 5
         if (len >= off + 6) {
             for (int i = 0; i < 8; i++) {
                 if (rx[off + 5] & (1 << i)) {
-                    b |= s_ctx.button_map[4 + i];
+                    b |= s_gh->ctx.button_map[4 + i];
                 }
             }
         }
@@ -922,18 +934,18 @@ int generic_hid_parse_report(const uint8_t* rx, int len, OrbisPadData* out, cons
             b |= DS4_BUTTON_PS;
         }
 
-        s_state.buttons = b;
-        s_state.l2 = (b & DS4_BUTTON_L2) ? 255 : 0;
-        s_state.r2 = (b & DS4_BUTTON_R2) ? 255 : 0;
+        s_gh->state.buttons = b;
+        s_gh->state.l2 = (b & DS4_BUTTON_L2) ? 255 : 0;
+        s_gh->state.r2 = (b & DS4_BUTTON_R2) ? 255 : 0;
 
         uint8_t deadzone = cfg ? cfg->stick_deadzone : 15;
-        out->leftStick.x  = translator_apply_deadzone(s_state.lx, deadzone);
-        out->leftStick.y  = translator_apply_deadzone(s_state.ly, deadzone);
-        out->rightStick.x = translator_apply_deadzone(s_state.rx, deadzone);
-        out->rightStick.y = translator_apply_deadzone(s_state.ry, deadzone);
-        out->analogButtons.l2 = s_state.l2;
-        out->analogButtons.r2 = s_state.r2;
-        out->buttons = s_state.buttons;
+        out->leftStick.x  = translator_apply_deadzone(s_gh->state.lx, deadzone);
+        out->leftStick.y  = translator_apply_deadzone(s_gh->state.ly, deadzone);
+        out->rightStick.x = translator_apply_deadzone(s_gh->state.rx, deadzone);
+        out->rightStick.y = translator_apply_deadzone(s_gh->state.ry, deadzone);
+        out->analogButtons.l2 = s_gh->state.l2;
+        out->analogButtons.r2 = s_gh->state.r2;
+        out->buttons = s_gh->state.buttons;
         out->connected = 1;
         return 1;
     }
@@ -941,41 +953,41 @@ int generic_hid_parse_report(const uint8_t* rx, int len, OrbisPadData* out, cons
     const uint8_t *d = rx;
     uint8_t rid = 0;
 
-    if (s_ctx.has_ids) {
+    if (s_gh->ctx.has_ids) {
         if (len < 2) return 0;
         rid = rx[0];
         d = rx + 1;
         len--;
     }
 
-    uint8_t *out_axes[ROLE_N] = { &s_state.lx, &s_state.ly, &s_state.rx, &s_state.ry, &s_state.l2, &s_state.r2 };
+    uint8_t *out_axes[ROLE_N] = { &s_gh->state.lx, &s_gh->state.ly, &s_gh->state.rx, &s_gh->state.ry, &s_gh->state.l2, &s_gh->state.r2 };
     uint32_t b = 0, mask = 0;
     int used = 0, trig[2] = { 0, 0 };
 
     // Update axes
     for (int i = 0; i < ROLE_N; i++) {
-        if (s_ctx.role[i] == AX_NONE) continue;
-        const hid_field *f = &s_ctx.axis[s_ctx.role[i]];
+        if (s_gh->ctx.role[i] == AX_NONE) continue;
+        const hid_field *f = &s_gh->ctx.axis[s_gh->ctx.role[i]];
         if (!f->present || f->rid != rid) continue;
         uint8_t v = to_byte(f, get_bits(d, len, f));
-        *out_axes[i] = s_ctx.invert[i] ? (uint8_t)(255 - v) : v;
+        *out_axes[i] = s_gh->ctx.invert[i] ? (uint8_t)(255 - v) : v;
         if (i == ROLE_L2) trig[0] = 1;
         if (i == ROLE_R2) trig[1] = 1;
         used = 1;
     }
 
     // Update digital buttons
-    for (int i = 0; i < s_ctx.nbuttons; i++) {
-        const hid_field *f = &s_ctx.button[i];
+    for (int i = 0; i < s_gh->ctx.nbuttons; i++) {
+        const hid_field *f = &s_gh->ctx.button[i];
         if (!f->present || f->rid != rid) continue;
-        mask |= s_ctx.button_map[i];
-        if (get_bits(d, len, f)) b |= s_ctx.button_map[i];
+        mask |= s_gh->ctx.button_map[i];
+        if (get_bits(d, len, f)) b |= s_gh->ctx.button_map[i];
         used = 1;
     }
 
     // Update HAT D-Pad
-    if (s_ctx.axis[AX_HAT].present && s_ctx.axis[AX_HAT].rid == rid) {
-        const hid_field *f = &s_ctx.axis[AX_HAT];
+    if (s_gh->ctx.axis[AX_HAT].present && s_gh->ctx.axis[AX_HAT].rid == rid) {
+        const hid_field *f = &s_gh->ctx.axis[AX_HAT];
         int32_t h = get_bits(d, len, f) - f->min;
         mask |= DS4_BUTTON_DPAD_UP | DS4_BUTTON_DPAD_DOWN | DS4_BUTTON_DPAD_LEFT | DS4_BUTTON_DPAD_RIGHT;
         if (h >= 0 && h < 8) b |= dirs[h];
@@ -983,28 +995,28 @@ int generic_hid_parse_report(const uint8_t* rx, int len, OrbisPadData* out, cons
     }
 
     // Home / Back
-    if (s_ctx.home.present && s_ctx.home.rid == rid) {
+    if (s_gh->ctx.home.present && s_gh->ctx.home.rid == rid) {
         mask |= DS4_BUTTON_PS;
-        if (get_bits(d, len, &s_ctx.home)) b |= DS4_BUTTON_PS;
+        if (get_bits(d, len, &s_gh->ctx.home)) b |= DS4_BUTTON_PS;
         used = 1;
     }
-    if (s_ctx.back.present && s_ctx.back.rid == rid) {
+    if (s_gh->ctx.back.present && s_gh->ctx.back.rid == rid) {
         uint32_t back_target = (g_config.back_button_action == CONFIG_BACK_TOUCHPAD) ? DS4_BUTTON_TOUCHPAD : DS4_BUTTON_SHARE;
         mask |= back_target;
-        if (get_bits(d, len, &s_ctx.back)) b |= back_target;
+        if (get_bits(d, len, &s_gh->ctx.back)) b |= back_target;
         used = 1;
     }
 
     // If report was not parsed via descriptor fields (e.g. descriptor read failed)
-    if (!used && !s_configured && len >= 5) {
+    if (!used && !s_gh->configured && len >= 5) {
         int off = 0;
         if (rx[0] <= 4 && len >= 6 && rx[1] >= 80 && rx[1] <= 180) {
             off = 1; // rx[0] is Report ID
         }
-        s_state.lx = rx[off + 0];
-        s_state.ly = rx[off + 1];
-        s_state.rx = rx[off + 2];
-        s_state.ry = rx[off + 3];
+        s_gh->state.lx = rx[off + 0];
+        s_gh->state.ly = rx[off + 1];
+        s_gh->state.rx = rx[off + 2];
+        s_gh->state.ry = rx[off + 3];
         uint8_t hat = rx[off + 4] & 0x0F;
         mask |= DS4_BUTTON_DPAD_UP | DS4_BUTTON_DPAD_DOWN | DS4_BUTTON_DPAD_LEFT | DS4_BUTTON_DPAD_RIGHT;
         if (hat < 8) b |= dirs[hat];
@@ -1015,14 +1027,14 @@ int generic_hid_parse_report(const uint8_t* rx, int len, OrbisPadData* out, cons
                 // Handle pads where buttons 1-4 are packed into the high nibble of byte 4
                 btns = ((uint16_t)btns << 4) | nibble_btns;
             }
-            int max_fallback_btns = (s_ctx.nbuttons > 0 && s_ctx.nbuttons <= 14) ? s_ctx.nbuttons : 12;
+            int max_fallback_btns = (s_gh->ctx.nbuttons > 0 && s_gh->ctx.nbuttons <= 14) ? s_gh->ctx.nbuttons : 12;
             for (int i = 0; i < max_fallback_btns; i++) {
                 // In unconfigured raw fallback, ignore phantom PS / Touchpad bindings from telemetry bits
-                if (!s_configured && (s_ctx.button_map[i] & (DS4_BUTTON_PS | DS4_BUTTON_TOUCHPAD))) {
+                if (!s_gh->configured && (s_gh->ctx.button_map[i] & (DS4_BUTTON_PS | DS4_BUTTON_TOUCHPAD))) {
                     continue;
                 }
-                mask |= s_ctx.button_map[i];
-                if (btns & (1 << i)) b |= s_ctx.button_map[i];
+                mask |= s_gh->ctx.button_map[i];
+                if (btns & (1 << i)) b |= s_gh->ctx.button_map[i];
             }
         }
         used = 1;
@@ -1030,23 +1042,23 @@ int generic_hid_parse_report(const uint8_t* rx, int len, OrbisPadData* out, cons
 
     if (!used) return 0;
 
-    if (trig[0]) { mask |= DS4_BUTTON_L2; if (s_state.l2 > 0x20) b |= DS4_BUTTON_L2; }
-    if (trig[1]) { mask |= DS4_BUTTON_R2; if (s_state.r2 > 0x20) b |= DS4_BUTTON_R2; }
+    if (trig[0]) { mask |= DS4_BUTTON_L2; if (s_gh->state.l2 > 0x20) b |= DS4_BUTTON_L2; }
+    if (trig[1]) { mask |= DS4_BUTTON_R2; if (s_gh->state.r2 > 0x20) b |= DS4_BUTTON_R2; }
 
-    s_state.buttons = (s_state.buttons & ~mask) | b;
-    if (s_ctx.role[ROLE_L2] == AX_NONE && (mask & DS4_BUTTON_L2)) s_state.l2 = (b & DS4_BUTTON_L2) ? 255 : 0;
-    if (s_ctx.role[ROLE_R2] == AX_NONE && (mask & DS4_BUTTON_R2)) s_state.r2 = (b & DS4_BUTTON_R2) ? 255 : 0;
+    s_gh->state.buttons = (s_gh->state.buttons & ~mask) | b;
+    if (s_gh->ctx.role[ROLE_L2] == AX_NONE && (mask & DS4_BUTTON_L2)) s_gh->state.l2 = (b & DS4_BUTTON_L2) ? 255 : 0;
+    if (s_gh->ctx.role[ROLE_R2] == AX_NONE && (mask & DS4_BUTTON_R2)) s_gh->state.r2 = (b & DS4_BUTTON_R2) ? 255 : 0;
 
     // Output to OrbisPadData with deadzone applied
     // Note: Standard HID already reports Y-axis with 0=UP and 255=DOWN matching PS4 DualShock 4
     uint8_t deadzone = cfg ? cfg->stick_deadzone : 15;
-    out->leftStick.x  = translator_apply_deadzone(s_state.lx, deadzone);
-    out->leftStick.y  = translator_apply_deadzone(s_state.ly, deadzone);
-    out->rightStick.x = translator_apply_deadzone(s_state.rx, deadzone);
-    out->rightStick.y = translator_apply_deadzone(s_state.ry, deadzone);
-    out->analogButtons.l2 = s_state.l2;
-    out->analogButtons.r2 = s_state.r2;
-    out->buttons = s_state.buttons;
+    out->leftStick.x  = translator_apply_deadzone(s_gh->state.lx, deadzone);
+    out->leftStick.y  = translator_apply_deadzone(s_gh->state.ly, deadzone);
+    out->rightStick.x = translator_apply_deadzone(s_gh->state.rx, deadzone);
+    out->rightStick.y = translator_apply_deadzone(s_gh->state.ry, deadzone);
+    out->analogButtons.l2 = s_gh->state.l2;
+    out->analogButtons.r2 = s_gh->state.r2;
+    out->buttons = s_gh->state.buttons;
     out->connected = 1;
 
     return 1;
@@ -1067,7 +1079,7 @@ static void send_hid_output_packet(libusb_device_handle* h, uint8_t ep_out, uint
     }
     // Never fall back to EP0 SET_REPORT on Logitech (0x046D), ShanWan (0x2563) or Betop (0x20BC),
     // as control transfers trigger the LG_NOGET hardware bug, stalling EP_IN and locking motors.
-    bool is_noget_quirk = (s_ctx.vid == 0x046D || s_ctx.vid == 0x2563 || s_ctx.vid == 0x20BC);
+    bool is_noget_quirk = (s_gh->ctx.vid == 0x046D || s_gh->ctx.vid == 0x2563 || s_gh->ctx.vid == 0x20BC);
     if (!sent && ctrl_transfer && !is_noget_quirk) {
         // HID Class-Specific Request: SET_REPORT (bRequest=0x09), Report Type: Output (0x02)
         uint16_t wValue = (uint16_t)(0x0200 | report_id);
@@ -1083,7 +1095,7 @@ void generic_hid_send_rumble(libusb_device_handle* h, uint16_t vid, uint16_t pid
     if (!h) return;
 
     // 1. Check if explicitly disabled via `rumble = none`
-    if (s_ctx.custom_rumble_len == 0xFF) {
+    if (s_gh->ctx.custom_rumble_len == 0xFF) {
         return;
     }
 
@@ -1112,11 +1124,11 @@ void generic_hid_send_rumble(libusb_device_handle* h, uint16_t vid, uint16_t pid
     }
 
     // 3. User-defined custom rumble template in /data/onefamily/controllers/VVVV_PPPP.ini
-    if (s_ctx.custom_rumble_len > 0) {
+    if (s_gh->ctx.custom_rumble_len > 0) {
         uint8_t pkt[32];
         int len = 0;
-        for (int i = 0; i < s_ctx.custom_rumble_len && len < (int)sizeof(pkt) - 2; i++) {
-            switch (s_ctx.custom_rumble[i].type) {
+        for (int i = 0; i < s_gh->ctx.custom_rumble_len && len < (int)sizeof(pkt) - 2; i++) {
+            switch (s_gh->ctx.custom_rumble[i].type) {
                 case RUMBLE_TOKEN_LARGE:
                     pkt[len++] = large_motor;
                     break;
@@ -1142,7 +1154,7 @@ void generic_hid_send_rumble(libusb_device_handle* h, uint16_t vid, uint16_t pid
                     break;
                 }
                 default:
-                    pkt[len++] = s_ctx.custom_rumble[i].val;
+                    pkt[len++] = s_gh->ctx.custom_rumble[i].val;
                     break;
             }
         }
@@ -1164,7 +1176,7 @@ void generic_hid_send_rumble(libusb_device_handle* h, uint16_t vid, uint16_t pid
         if (ctrl_transfer) {
             ctrl_transfer(h, 0x21, 0x09, 0x0281, (uint16_t)iface, pkt81, sizeof(pkt81), 2);
         }
-        if (s_ctx.out_present && s_ctx.out_rid == 0x05) {
+        if (s_gh->ctx.out_present && s_gh->ctx.out_rid == 0x05) {
             uint8_t pkt05[5] = { 0x05, large_motor, small_motor, 0x00, 0x00 };
             send_hid_output_packet(h, ep_out, iface, 0x05, pkt05, sizeof(pkt05), intr_transfer, ctrl_transfer);
         }
@@ -1218,23 +1230,23 @@ void generic_hid_send_rumble(libusb_device_handle* h, uint16_t vid, uint16_t pid
     }
 
     // 3. Level 3: Auto-Discovered Output Report from HID Report Descriptor (tag == 9)
-    if (s_ctx.out_present && s_ctx.out_bits >= 16) {
+    if (s_gh->ctx.out_present && s_gh->ctx.out_bits >= 16) {
         uint8_t pkt[64];
         memset(pkt, 0, sizeof(pkt));
 
-        int body_bytes = (s_ctx.out_bits + 7) / 8;
+        int body_bytes = (s_gh->ctx.out_bits + 7) / 8;
         if (body_bytes < 2) body_bytes = 2;
         if (body_bytes > 62) body_bytes = 62;
 
         int pos = 0;
-        if (s_ctx.out_has_ids) {
-            pkt[pos++] = s_ctx.out_rid;
+        if (s_gh->ctx.out_has_ids) {
+            pkt[pos++] = s_gh->ctx.out_rid;
         }
 
-        int data_off = pos + (s_ctx.out_data_bit_off / 8);
+        int data_off = pos + (s_gh->ctx.out_data_bit_off / 8);
         int total_len = pos + body_bytes;
 
-        if (s_ctx.out_field_size == 16 && data_off + 4 <= total_len) {
+        if (s_gh->ctx.out_field_size == 16 && data_off + 4 <= total_len) {
             uint16_t strong = (uint16_t)large_motor * 257;
             uint16_t weak   = (uint16_t)small_motor * 257;
             pkt[data_off + 0] = (uint8_t)(strong & 0xFF);
@@ -1246,7 +1258,7 @@ void generic_hid_send_rumble(libusb_device_handle* h, uint16_t vid, uint16_t pid
             pkt[data_off + 1] = small_motor;
         }
 
-        send_hid_output_packet(h, ep_out, iface, s_ctx.out_rid, pkt, total_len, intr_transfer, ctrl_transfer);
+        send_hid_output_packet(h, ep_out, iface, s_gh->ctx.out_rid, pkt, total_len, intr_transfer, ctrl_transfer);
         return;
     }
 

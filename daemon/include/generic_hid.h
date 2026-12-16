@@ -42,6 +42,13 @@ int generic_hid_setup(libusb_device_handle* h, uint16_t vid, uint16_t pid, uint8
                       int (*ctrl_transfer)(libusb_device_handle*, uint8_t, uint8_t, uint16_t, uint16_t, unsigned char*, uint16_t, uint32_t));
 
 /*
+ * Multi-USB (OneFamily ES): select which claimed USB pad's parser context the
+ * following generic_hid_* calls use (0..GENERIC_HID_MAX_SLOTS-1).
+ */
+#define GENERIC_HID_MAX_SLOTS 4
+void generic_hid_select(int idx);
+
+/*
  * Reset internal generic HID parser state on disconnect.
  */
 void generic_hid_reset(void);

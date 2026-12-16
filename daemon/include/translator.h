@@ -48,6 +48,14 @@ typedef struct {
 void translator_init(TranslatorConfig* config);
 
 /*
+ * Multi-USB (OneFamily ES): select the per-pad motion fusion state used by the
+ * Switch Pro and DS4 converters (0..TRANSLATOR_MAX_MOTION_SLOTS-1).
+ */
+#define TRANSLATOR_MAX_MOTION_SLOTS 4
+void translator_select_motion_slot(int idx);
+void translator_reset_motion_slot(int idx);
+
+/*
  * Translate Xbox 360 report to OrbisPadData
  *
  * @param xbox      Input Xbox 360 report

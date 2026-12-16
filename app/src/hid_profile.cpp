@@ -50,11 +50,12 @@ bool HidProfile::read_status(HidStatus& out) {
     out.type = "none";
     out.extended_mode = true;
     out.devices.clear();
+    out.usb.clear();
 
     int fd = sceKernelOpen("/data/onefamily/onefamily.status", O_RDONLY, 0);
     if (fd < 0) return false;
 
-    char buf[1024];
+    char buf[2048];
     memset(buf, 0, sizeof(buf));
     ssize_t bytes_read = sceKernelRead(fd, buf, sizeof(buf) - 1);
     sceKernelClose(fd);
@@ -98,6 +99,18 @@ bool HidProfile::read_status(HidStatus& out) {
                     out.extended_mode = (atoi(v.c_str()) != 0);
                 } else if (k == "count") {
                     out.device_count = atoi(v.c_str());
+                } else if (k.rfind("usb_", 0) == 0 && k != "usb_count") {
+                    int idx = 0;
+                    char field[32] = {0};
+                    if (sscanf(k.c_str(), "usb_%d_%31s", &idx, field) == 2 && idx >= 0 && idx < 4) {
+                        if ((size_t)idx >= out.usb.size()) out.usb.resize(idx + 1);
+                        UsbPadInfo& u = out.usb[idx];
+                        if (strcmp(field, "type") == 0) u.type = v;
+                        else if (strcmp(field, "vid") == 0) u.vid = (uint16_t)strtoul(v.c_str(), NULL, 16);
+                        else if (strcmp(field, "pid") == 0) u.pid = (uint16_t)strtoul(v.c_str(), NULL, 16);
+                        else if (strcmp(field, "name") == 0) u.name = v;
+                        else if (strcmp(field, "slot") == 0) u.player_slot = atoi(v.c_str()) > 0 ? atoi(v.c_str()) : 1;
+                    }
                 } else if (k.rfind("dev_", 0) == 0) {
                     int devIdx = 0;
                     char field[32] = {0};

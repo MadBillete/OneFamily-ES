@@ -21,15 +21,99 @@
 #include <string.h>
 #include "daemon_syscalls.h"
 
-UsbControllerState g_usb_state;
+typedef struct {
+    uint32_t src_bit;
+    uint32_t dst_bit;
+} ButtonRemapRule;
+
+#define MAX_REMAP_RULES 32
+
+/*
+ * Multi-USB (OneFamily ES): everything that used to be "the" USB controller now lives in
+ * one UsbPad per claimed device. s_pad points at the pad being serviced; every helper below
+ * works on s_pad, and the public entry points select each pad in turn with usb_pad_select().
+ */
+typedef struct {
+    int                   index;
+    UsbControllerState    st;
+    libusb_device_handle *dev_handle;
+    libusb_device        *cur_dev;
+    bool                  has_bus_addr;
+    uint8_t               bus;
+    uint8_t               addr;
+    int                   claimed_interface;
+    int                   claimed_kbd_interface;
+    int                   nbuttons;
+    uint8_t               xboxone_guide;
+    OrbisPadData          last_ds4;
+    int                   logged_first_report;
+    int                   logged_x360_report;
+    int                   logged_xone_report;
+    int                   logged_generic_report;
+    int                   last_guide_pressed;
+    int                   consecutive_disconnects;
+    int                   consecutive_transfer_errors;
+    int                   consecutive_timeouts;
+    uint64_t              last_presence_probe_us;
+    int                   x360_ep_out_stalls;
+    int                   xone_ep_out_stalls;
+    int                   x360_wireless_present;
+    uint64_t              connect_time_us;
+    bool                  is_reenum_ds4;
+    bool                  switch_pro_full_mode;
+    int                   ds4_ep_out_stalls;
+    int                   vpad_slot;
+    bool                  share_combo_active;
+    bool                  share_was_down;
+    bool                  share_hold_forwarded;
+    uint64_t              share_down_since_us;
+    uint64_t              share_tap_until_us;
+    ButtonRemapRule       remap_rules[MAX_REMAP_RULES];
+    int                   remap_rule_count;
+    uint8_t               gip_init_seq;
+    uint8_t               xone_seq;
+    uint8_t               switch_rumble_cnt;
+} UsbPad;
+
+static UsbPad  s_pads[USB_MAX_PADS];
+static UsbPad *s_pad = &s_pads[0];
+
+static void usb_pad_reset_fields(UsbPad *p, int index) {
+    memset(p, 0, sizeof(*p));
+    p->index = index;
+    p->claimed_interface = -1;
+    p->claimed_kbd_interface = -1;
+    p->x360_wireless_present = -1;
+    p->vpad_slot = -1;
+    p->gip_init_seq = 1;
+    p->nbuttons = 16;
+    p->last_ds4.leftStick.x = 128;
+    p->last_ds4.leftStick.y = 128;
+    p->last_ds4.rightStick.x = 128;
+    p->last_ds4.rightStick.y = 128;
+}
+
+static void usb_pad_select(UsbPad *p) {
+    s_pad = p;
+    generic_hid_select(p->index);
+    translator_select_motion_slot(p->index);
+}
+
+// Distinct non-zero key per USB pad so vpad gives every pad its own virtual DualShock 4
+static uint64_t usb_pad_vpad_key(const UsbPad *p) {
+    return 0x05B0000000000000ULL | (uint64_t)(p->index + 1);
+}
+
+static int usb_pads_in_use(void) {
+    int n = 0;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected) n++;
+    }
+    return n;
+}
+
 
 static int g_hUsbd = 0;
-static libusb_device_handle *g_dev_handle = NULL;
-static libusb_device *g_cur_dev = NULL;
-static int g_claimed_interface = -1;
-static int s_claimed_kbd_interface = -1;
-static uint8_t s_xboxone_guide = 0;
-static OrbisPadData s_last_ds4;
 static const char* controller_type_to_str(ControllerType type);
 static const char* controller_type_to_id(ControllerType type);
 
@@ -55,6 +139,8 @@ typedef int32_t (*sceUsbdSetInterfaceAltSetting_t)(libusb_device_handle*, int32_
 typedef int32_t (*sceUsbdGetConfiguration_t)(libusb_device_handle*, int32_t*);
 typedef int32_t (*sceUsbdSetConfiguration_t)(libusb_device_handle*, int32_t);
 typedef int32_t (*sceUsbdGetConfigDescriptor_t)(libusb_device*, uint8_t, struct libusb_config_descriptor**);
+typedef uint8_t (*sceUsbdGetBusNumber_t)(libusb_device*);
+typedef uint8_t (*sceUsbdGetDeviceAddress_t)(libusb_device*);
 
 static sceUsbdInit_t                       p_sceUsbdInit = NULL;
 static sceUsbdExit_t                       p_sceUsbdExit = NULL;
@@ -77,6 +163,8 @@ static sceUsbdSetInterfaceAltSetting_t     p_sceUsbdSetInterfaceAltSetting = NUL
 static sceUsbdGetConfiguration_t           p_sceUsbdGetConfiguration = NULL;
 static sceUsbdSetConfiguration_t           p_sceUsbdSetConfiguration = NULL;
 static sceUsbdGetConfigDescriptor_t        p_sceUsbdGetConfigDescriptor = NULL;
+static sceUsbdGetBusNumber_t               p_sceUsbdGetBusNumber = NULL;
+static sceUsbdGetDeviceAddress_t           p_sceUsbdGetDeviceAddress = NULL;
 
 int32_t usbd_get_active_config_descriptor(libusb_device* dev, struct libusb_config_descriptor** config) {
     if (p_sceUsbdGetActiveConfigDescriptor && p_sceUsbdGetActiveConfigDescriptor(dev, config) == 0 && *config) {
@@ -127,6 +215,11 @@ static int load_usbd(void) {
     daemon_sys_dlsym(g_hUsbd, "sceUsbdGetConfiguration", (void**)&p_sceUsbdGetConfiguration);
     daemon_sys_dlsym(g_hUsbd, "sceUsbdSetConfiguration", (void**)&p_sceUsbdSetConfiguration);
     daemon_sys_dlsym(g_hUsbd, "sceUsbdGetConfigDescriptor", (void**)&p_sceUsbdGetConfigDescriptor);
+    // Optional (Multi-USB): used to tell apart two pads with the same VID:PID
+    daemon_sys_dlsym(g_hUsbd, "sceUsbdGetBusNumber", (void**)&p_sceUsbdGetBusNumber);
+    daemon_sys_dlsym(g_hUsbd, "sceUsbdGetDeviceAddress", (void**)&p_sceUsbdGetDeviceAddress);
+    daemon_log(LOG_LEVEL_INFO, "Multi-USB: GetBusNumber=%s GetDeviceAddress=%s",
+               p_sceUsbdGetBusNumber ? "yes" : "no", p_sceUsbdGetDeviceAddress ? "yes" : "no");
 
     if (p_sceUsbdInit) {
         p_sceUsbdInit();
@@ -135,44 +228,81 @@ static int load_usbd(void) {
     return 0;
 }
 
-static int s_logged_first_report = 0;
-static int s_logged_x360_report = 0;
-static int s_logged_xone_report = 0;
-static int s_logged_generic_report = 0;
-static int s_last_guide_pressed = 0;
-static int s_consecutive_disconnects = 0;
-static int s_consecutive_transfer_errors = 0;
-static int s_consecutive_timeouts = 0;
-static int s_x360_ep_out_stalls = 0;
-static int s_xone_ep_out_stalls = 0;
-static int s_x360_wireless_present = -1;
 
-static void write_status_file(bool connected, ControllerType type, uint16_t vid, uint16_t pid, const char* name, int nbuttons) {
+static const char* controller_friendly_name(ControllerType type, uint16_t vid, uint16_t pid);
+
+// Multi-USB (OneFamily ES): onefamily.status keeps its original single-pad keys, describing the
+// first claimed USB pad (so older companion apps keep working), and adds usb_count plus
+// usb_N_* lines for every claimed USB pad. Unknown keys are ignored by the app's parser.
+static void write_status_file(void) {
     daemon_sys_mkdir("/data", 0777);
     daemon_sys_mkdir("/data/onefamily", 0777);
     int fd = daemon_sys_open("/data/onefamily/onefamily.status", 0x0001 | 0x0200 | 0x0400, 0666);
-    if (fd >= 0) {
-        char buf[256];
-        int len = snprintf(buf, sizeof(buf),
-            "connected = %d\n"
+    if (fd < 0) return;
+
+    const UsbPad *first = NULL;
+    int count = 0;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected) {
+            if (!first) first = &s_pads[i];
+            count++;
+        }
+    }
+
+    char buf[1536];
+    int len;
+    if (first) {
+        len = snprintf(buf, sizeof(buf),
+            "connected = 1\n"
             "type = %s\n"
             "vid = 0x%04X\n"
             "pid = 0x%04X\n"
             "name = %s\n"
             "nbuttons = %d\n"
             "player_slot = %d\n"
-            "user_name = %s\n",
-            connected ? 1 : 0,
-            controller_type_to_id(type),
-            vid, pid,
-            name ? name : "Unknown",
-            nbuttons,
-            connected ? vpad_get_assigned_slot() : 1,
-            connected ? vpad_get_assigned_user() : "None"
-        );
-        daemon_sys_write(fd, buf, len);
-        daemon_sys_close(fd);
+            "user_name = %s\n"
+            "usb_count = %d\n",
+            controller_type_to_id(first->st.type),
+            first->st.vid, first->st.pid,
+            controller_friendly_name(first->st.type, first->st.vid, first->st.pid),
+            first->nbuttons,
+            vpad_get_assigned_slot_num(first->vpad_slot),
+            vpad_get_slot_user(first->vpad_slot),
+            count);
+    } else {
+        len = snprintf(buf, sizeof(buf),
+            "connected = 0\n"
+            "type = %s\n"
+            "vid = 0x0000\n"
+            "pid = 0x0000\n"
+            "name = None\n"
+            "nbuttons = 0\n"
+            "player_slot = 1\n"
+            "user_name = None\n"
+            "usb_count = 0\n",
+            controller_type_to_id(CONTROLLER_NONE));
     }
+
+    int n = 0;
+    for (int i = 0; i < USB_MAX_PADS && len < (int)sizeof(buf) - 200; i++) {
+        const UsbPad *p = &s_pads[i];
+        if (!p->st.connected) continue;
+        len += snprintf(buf + len, sizeof(buf) - len,
+            "usb_%d_type = %s\n"
+            "usb_%d_vid = 0x%04X\n"
+            "usb_%d_pid = 0x%04X\n"
+            "usb_%d_name = %s\n"
+            "usb_%d_slot = %d\n",
+            n, controller_type_to_id(p->st.type),
+            n, p->st.vid,
+            n, p->st.pid,
+            n, controller_friendly_name(p->st.type, p->st.vid, p->st.pid),
+            n, vpad_get_assigned_slot_num(p->vpad_slot));
+        n++;
+    }
+
+    daemon_sys_write(fd, buf, len);
+    daemon_sys_close(fd);
 }
 
 static void close_controller(void);
@@ -183,19 +313,15 @@ static uint64_t s_failed_cooldown_until_us = 0;
 
 // Track when the current controller was connected to suppress spurious notifications
 // for multi-mode controllers that re-enumerate (e.g. Trust GXT Muta 542 DS4->Switch Pro).
-static uint64_t s_usb_connect_time_us = 0;
-static bool     s_usb_is_reenum_ds4 = false; // true when DS4 third-party claimed as re-enum step
 
 // Track multi-mode Switch Pro / DS4 clones cycling on the USB bus (e.g. GXtrust Muta 542)
 static uint64_t s_last_switch_clone_seen_us = 0;
 static uint64_t s_last_unclaimed_ds4_disconnect_us = 0;
 static int      s_unclaimed_ds4_cycle_count = 0;
 static bool     s_force_claim_cycling_ds4 = false;
-static bool     s_switch_pro_full_mode = false;
 static uint16_t s_cached_sony_vid = 0;
 static uint16_t s_cached_sony_pid = 0;
 static int      s_cached_sony_result = -1;
-static int      s_ds4_ep_out_stalls = 0;
 
 // Blacklist of non-gamepad HID devices (e.g. USB headsets/DACs/mice) rejected by generic_hid_setup
 // so scan_and_open does not re-open and detach their kernel driver every 1.5s.
@@ -225,12 +351,6 @@ static void add_rejected_hid_device(uint16_t vid, uint16_t pid) {
     }
 }
 
-static int      s_usb_vpad_slot = -1;
-static bool     s_share_combo_active = false;
-static bool     s_share_was_down = false;
-static bool     s_share_hold_forwarded = false;
-static uint64_t s_share_down_since_us = 0;
-static uint64_t s_share_tap_until_us = 0;
 
 // Universal per-controller button remapping (Issue #59: supports all native and generic controllers via VVVV_PPPP.ini)
 #define REMAP_BTN_COUNT 17
@@ -259,14 +379,6 @@ static const RemapButtonDef s_remap_btns[REMAP_BTN_COUNT] = {
     { "down",     DS4_BUTTON_DPAD_DOWN }
 };
 
-typedef struct {
-    uint32_t src_bit;
-    uint32_t dst_bit;
-} ButtonRemapRule;
-
-#define MAX_REMAP_RULES 32
-static ButtonRemapRule s_remap_rules[MAX_REMAP_RULES];
-static int s_remap_rule_count = 0;
 static ButtonRemapRule s_bt_remap_rules[MAX_REMAP_RULES];
 static int s_bt_remap_rule_count = 0;
 
@@ -385,7 +497,7 @@ static void load_controller_remap_ini_into(uint16_t vid, uint16_t pid, ButtonRem
 }
 
 static void load_controller_remap_ini(uint16_t vid, uint16_t pid) {
-    load_controller_remap_ini_into(vid, pid, s_remap_rules, &s_remap_rule_count);
+    load_controller_remap_ini_into(vid, pid, s_pad->remap_rules, &s_pad->remap_rule_count);
 }
 
 void usb_driver_load_remap_for_bt(void) {
@@ -416,75 +528,66 @@ void usb_driver_apply_bt_remap(OrbisPadData* ds4) {
 }
 
 void usb_driver_reload_remap(void) {
-    if (g_usb_state.connected) {
-        load_controller_remap_ini(g_usb_state.vid, g_usb_state.pid);
+    UsbPad *prev = s_pad;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected) {
+            usb_pad_select(&s_pads[i]);
+            load_controller_remap_ini(s_pad->st.vid, s_pad->st.pid);
+        }
     }
+    usb_pad_select(prev);
     usb_driver_load_remap_for_bt();
 }
 
+void usb_driver_reload_generic_profiles(void) {
+    UsbPad *prev = s_pad;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected && s_pads[i].st.type == CONTROLLER_GENERIC_HID) {
+            usb_pad_select(&s_pads[i]);
+            generic_hid_reload(s_pad->st.vid, s_pad->st.pid);
+            daemon_notify("OneFamily: HID Profile Reloaded");
+        }
+    }
+    usb_pad_select(prev);
+}
+
 static void close_controller(void) {
-    bool had_vpad = (s_usb_vpad_slot >= 0) ? vpad_slot_is_active(s_usb_vpad_slot) : false;
-    uint16_t closing_vid = g_usb_state.vid;
-    uint16_t closing_pid = g_usb_state.pid;
-    int had_any_reports = s_logged_first_report;
-    int had_errors = s_consecutive_transfer_errors;
+    bool had_vpad = (s_pad->vpad_slot >= 0) ? vpad_slot_is_active(s_pad->vpad_slot) : false;
+    uint16_t closing_vid = s_pad->st.vid;
+    uint16_t closing_pid = s_pad->st.pid;
+    int had_any_reports = s_pad->logged_first_report;
+    int had_errors = s_pad->consecutive_transfer_errors;
 
     // Detect fast-disconnect re-enumeration: a DS4 third-party (multi-mode clone cycling personality)
     // that disconnects within 2 seconds with zero input reports is just re-enumerating.
     // Suppress the user-visible notifications to avoid spam (e.g. Trust GXT Muta 542 DS4->Switch Pro).
-    uint64_t alive_us = (s_usb_connect_time_us > 0) ? (daemon_sys_time_us() - s_usb_connect_time_us) : UINT64_MAX;
-    bool is_reenum_disconnect = (s_usb_is_reenum_ds4 && !had_any_reports && alive_us < 2000000ULL);
-    s_usb_connect_time_us = 0;
-    s_usb_is_reenum_ds4 = false;
+    uint64_t alive_us = (s_pad->connect_time_us > 0) ? (daemon_sys_time_us() - s_pad->connect_time_us) : UINT64_MAX;
+    bool is_reenum_disconnect = (s_pad->is_reenum_ds4 && !had_any_reports && alive_us < 2000000ULL);
+    s_pad->connect_time_us = 0;
+    s_pad->is_reenum_ds4 = false;
 
-    if (s_usb_vpad_slot >= 0) {
-        vpad_slot_close(s_usb_vpad_slot);
-        s_usb_vpad_slot = -1;
+    if (s_pad->vpad_slot >= 0) {
+        vpad_slot_close(s_pad->vpad_slot);
+        s_pad->vpad_slot = -1;
     }
     generic_hid_reset();
-    write_status_file(false, CONTROLLER_NONE, 0, 0, "None", 0);
-    if (g_dev_handle) {
-        if (s_claimed_kbd_interface >= 0 && p_sceUsbdReleaseInterface) {
-            p_sceUsbdReleaseInterface(g_dev_handle, s_claimed_kbd_interface);
-            s_claimed_kbd_interface = -1;
+    if (s_pad->dev_handle) {
+        if (s_pad->claimed_kbd_interface >= 0 && p_sceUsbdReleaseInterface) {
+            p_sceUsbdReleaseInterface(s_pad->dev_handle, s_pad->claimed_kbd_interface);
+            s_pad->claimed_kbd_interface = -1;
         }
-        if (g_claimed_interface >= 0 && p_sceUsbdReleaseInterface) {
-            p_sceUsbdReleaseInterface(g_dev_handle, g_claimed_interface);
+        if (s_pad->claimed_interface >= 0 && p_sceUsbdReleaseInterface) {
+            p_sceUsbdReleaseInterface(s_pad->dev_handle, s_pad->claimed_interface);
         }
         if (p_sceUsbdClose) {
-            p_sceUsbdClose(g_dev_handle);
+            p_sceUsbdClose(s_pad->dev_handle);
         }
-        g_dev_handle = NULL;
+        s_pad->dev_handle = NULL;
     }
-    s_claimed_kbd_interface = -1;
-    g_claimed_interface = -1;
-    g_cur_dev = NULL;
-    g_usb_state.connected = false;
-    s_xboxone_guide = 0;
-    s_logged_first_report = 0;
-    s_logged_x360_report = 0;
-    s_logged_xone_report = 0;
-    s_logged_generic_report = 0;
-    s_last_guide_pressed = 0;
-    s_consecutive_disconnects = 0;
-    s_consecutive_transfer_errors = 0;
-    s_consecutive_timeouts = 0;
-    s_x360_ep_out_stalls = 0;
-    s_xone_ep_out_stalls = 0;
-    s_ds4_ep_out_stalls = 0;
-    s_x360_wireless_present = -1;
-    s_share_combo_active = false;
-    s_share_was_down = false;
-    s_share_hold_forwarded = false;
-    s_share_down_since_us = 0;
-    s_share_tap_until_us = 0;
-    s_switch_pro_full_mode = false;
-    s_remap_rule_count = 0;
-    memset(&s_last_ds4, 0, sizeof(s_last_ds4));
-    s_last_ds4.leftStick.x = 128;
-    s_last_ds4.leftStick.y = 128;
-    s_last_ds4.rightStick.x = 128;
-    s_last_ds4.rightStick.y = 128;
+    // Multi-USB: wipe this pad's state only; other claimed pads keep running.
+    usb_pad_reset_fields(s_pad, s_pad->index);
+    translator_reset_motion_slot(s_pad->index);
+    write_status_file();
 
     // Notification loop mitigation: if controller closed due to persistent transfer errors without streaming,
     // apply a 15-second cooldown before attempting to claim this device again.
@@ -499,7 +602,8 @@ static void close_controller(void) {
     if (is_reenum_disconnect) {
         daemon_log(LOG_LEVEL_INFO, "Controller disconnected from USB (re-enumeration: personality switch in progress)");
     } else {
-        daemon_log(LOG_LEVEL_INFO, "Controller disconnected from USB");
+        daemon_log(LOG_LEVEL_INFO, "Controller disconnected from USB (pad %d, VID:0x%04X PID:0x%04X, %d USB pad(s) left)",
+                   s_pad->index, closing_vid, closing_pid, usb_pads_in_use());
         if (had_vpad) {
             daemon_notify("OneFamily: Controller Disconnected");
         }
@@ -507,100 +611,99 @@ static void close_controller(void) {
 }
 
 static int send_init_packet(const uint8_t* pkt, int len) {
-    if (!g_dev_handle || !p_sceUsbdInterruptTransfer || g_usb_state.endpoint_out == 0) return -1;
+    if (!s_pad->dev_handle || !p_sceUsbdInterruptTransfer || s_pad->st.endpoint_out == 0) return -1;
     int transferred = 0;
-    int r = p_sceUsbdInterruptTransfer(g_dev_handle, g_usb_state.endpoint_out, (uint8_t*)pkt, len, &transferred, 20);
+    int r = p_sceUsbdInterruptTransfer(s_pad->dev_handle, s_pad->st.endpoint_out, (uint8_t*)pkt, len, &transferred, 20);
     if (r != 0 && p_sceUsbdClearHalt) {
-        p_sceUsbdClearHalt(g_dev_handle, g_usb_state.endpoint_out);
+        p_sceUsbdClearHalt(s_pad->dev_handle, s_pad->st.endpoint_out);
     }
     return r;
 }
 
 static int send_gip_ack(const uint8_t* pkt, int len) {
-    if (!g_dev_handle || !p_sceUsbdInterruptTransfer || g_usb_state.endpoint_out == 0) return -1;
+    if (!s_pad->dev_handle || !p_sceUsbdInterruptTransfer || s_pad->st.endpoint_out == 0) return -1;
     int transferred = 0;
-    return p_sceUsbdInterruptTransfer(g_dev_handle, g_usb_state.endpoint_out, (uint8_t*)pkt, len, &transferred, 5);
+    return p_sceUsbdInterruptTransfer(s_pad->dev_handle, s_pad->st.endpoint_out, (uint8_t*)pkt, len, &transferred, 5);
 }
 
-static uint8_t s_gip_init_seq = 1;
 
 static void send_gip_announce_response(void) {
-    uint8_t start_cmd[] = { 0x05, 0x20, s_gip_init_seq++, 0x01, 0x00 };
+    uint8_t start_cmd[] = { 0x05, 0x20, s_pad->gip_init_seq++, 0x01, 0x00 };
     send_init_packet(start_cmd, sizeof(start_cmd));
-    if (g_usb_state.vid == 0x045E) {
-        uint8_t led_cmd[] = { 0x0A, 0x20, s_gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
+    if (s_pad->st.vid == 0x045E) {
+        uint8_t led_cmd[] = { 0x0A, 0x20, s_pad->gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
         send_init_packet(led_cmd, sizeof(led_cmd));
-    } else if (g_usb_state.vid == 0x0E6F || g_usb_state.vid == 0x10F5) {
-        uint8_t pdp_init1[] = { 0x0a, 0x20, s_gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
+    } else if (s_pad->st.vid == 0x0E6F || s_pad->st.vid == 0x10F5) {
+        uint8_t pdp_init1[] = { 0x0a, 0x20, s_pad->gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
         send_init_packet(pdp_init1, sizeof(pdp_init1));
-        uint8_t pdp_init2[] = { 0x06, 0x20, s_gip_init_seq++, 0x02, 0x01, 0x00 };
+        uint8_t pdp_init2[] = { 0x06, 0x20, s_pad->gip_init_seq++, 0x02, 0x01, 0x00 };
         send_init_packet(pdp_init2, sizeof(pdp_init2));
     }
 }
 
 static void init_gip_controller(void) {
     daemon_log(LOG_LEVEL_INFO, "Sending GIP initialization handshake (VID=0x%04X, PID=0x%04X)...",
-               g_usb_state.vid, g_usb_state.pid);
+               s_pad->st.vid, s_pad->st.pid);
 
     // PowerA MOGA XP-Ultra (0x20D6:0x4005 - Issue #23 & AGENTS.md Section 4.3):
     // Only send standard GIP power-on without proprietary PowerA init/rumble packets that stall EP_IN.
-    bool is_powera_moga = (g_usb_state.vid == 0x20D6 && g_usb_state.pid == 0x4005);
+    bool is_powera_moga = (s_pad->st.vid == 0x20D6 && s_pad->st.pid == 0x4005);
 
     // 1. Power On / Host connection request (Generic Xbox One baseline)
-    uint8_t start_cmd[] = { 0x05, 0x20, s_gip_init_seq++, 0x01, 0x00 };
+    uint8_t start_cmd[] = { 0x05, 0x20, s_pad->gip_init_seq++, 0x01, 0x00 };
     send_init_packet(start_cmd, sizeof(start_cmd));
     daemon_sys_usleep(10000);
 
     // 2. Mode switch / host wake-up packet (Linux xpad: Xbox One S 0x02EA only)
-    if (g_usb_state.vid == 0x045E && g_usb_state.pid == 0x02EA) {
-        uint8_t s_init[] = { 0x05, 0x20, s_gip_init_seq++, 0x0F, 0x06 };
+    if (s_pad->st.vid == 0x045E && s_pad->st.pid == 0x02EA) {
+        uint8_t s_init[] = { 0x05, 0x20, s_pad->gip_init_seq++, 0x0F, 0x06 };
         send_init_packet(s_init, sizeof(s_init));
         daemon_sys_usleep(10000);
     }
 
     // 2b. Solid LED on Microsoft Xbox One / Series X|S controllers (Issue #104: stop blinking Xbox Guide button)
-    if (g_usb_state.vid == 0x045E) {
-        uint8_t led_cmd[] = { 0x0A, 0x20, s_gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
+    if (s_pad->st.vid == 0x045E) {
+        uint8_t led_cmd[] = { 0x0A, 0x20, s_pad->gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
         send_init_packet(led_cmd, sizeof(led_cmd));
         daemon_sys_usleep(10000);
     }
 
     // 3. Vendor specific handshakes:
     // Only send PowerA / Hori sequences to PowerA (0x20D6, excluding MOGA XP-Ultra) or Hori (0x0F0D) controllers
-    if ((g_usb_state.vid == 0x20D6 && !is_powera_moga) || g_usb_state.vid == 0x0F0D) {
-        uint8_t powera_init[] = { 0x01, 0x20, s_gip_init_seq++, 0x09, 0x00, 0x04, 0x20, 0x3a, 0x00, 0x00, 0x00, 0x80, 0x00 };
+    if ((s_pad->st.vid == 0x20D6 && !is_powera_moga) || s_pad->st.vid == 0x0F0D) {
+        uint8_t powera_init[] = { 0x01, 0x20, s_pad->gip_init_seq++, 0x09, 0x00, 0x04, 0x20, 0x3a, 0x00, 0x00, 0x00, 0x80, 0x00 };
         send_init_packet(powera_init, sizeof(powera_init));
         daemon_sys_usleep(10000);
 
         uint8_t powera_rumble_start[] = {
-            0x09, 0x00, s_gip_init_seq++, 0x09, 0x00, 0x0F, 0x00, 0x00, 0x1D, 0x1D, 0xFF, 0x00, 0x00
+            0x09, 0x00, s_pad->gip_init_seq++, 0x09, 0x00, 0x0F, 0x00, 0x00, 0x1D, 0x1D, 0xFF, 0x00, 0x00
         };
         send_init_packet(powera_rumble_start, sizeof(powera_rumble_start));
         daemon_sys_usleep(10000);
 
         uint8_t powera_rumble_stop[] = {
-            0x09, 0x00, s_gip_init_seq++, 0x09, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            0x09, 0x00, s_pad->gip_init_seq++, 0x09, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
         };
         send_init_packet(powera_rumble_stop, sizeof(powera_rumble_stop));
         daemon_sys_usleep(10000);
     }
     // Only send PDP / Victrix / Turtle Beach sequences to PDP (0x0E6F) or Turtle Beach (0x10F5)
-    else if (g_usb_state.vid == 0x0E6F || g_usb_state.vid == 0x10F5) {
-        uint8_t pdp_init1[] = { 0x0a, 0x20, s_gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
+    else if (s_pad->st.vid == 0x0E6F || s_pad->st.vid == 0x10F5) {
+        uint8_t pdp_init1[] = { 0x0a, 0x20, s_pad->gip_init_seq++, 0x03, 0x00, 0x01, 0x14 };
         send_init_packet(pdp_init1, sizeof(pdp_init1));
         daemon_sys_usleep(10000);
 
-        uint8_t pdp_init2[] = { 0x06, 0x20, s_gip_init_seq++, 0x02, 0x01, 0x00 };
+        uint8_t pdp_init2[] = { 0x06, 0x20, s_pad->gip_init_seq++, 0x02, 0x01, 0x00 };
         send_init_packet(pdp_init2, sizeof(pdp_init2));
         daemon_sys_usleep(10000);
     }
 
-    s_xone_ep_out_stalls = 0;
+    s_pad->xone_ep_out_stalls = 0;
 }
 
 static void init_xbox360_controller(libusb_device_handle* h, uint8_t interface_num, uint8_t ep_out, int is_wireless) {
-    if (h && p_sceUsbdClearHalt && g_usb_state.endpoint_in) {
-        p_sceUsbdClearHalt(h, g_usb_state.endpoint_in);
+    if (h && p_sceUsbdClearHalt && s_pad->st.endpoint_in) {
+        p_sceUsbdClearHalt(h, s_pad->st.endpoint_in);
         daemon_sys_usleep(5000);
     }
 
@@ -636,7 +739,7 @@ static void init_xbox360_controller(libusb_device_handle* h, uint8_t interface_n
             // Wireless dongles (e.g. GuliKit KK3 Max 2.4GHz adapter) do not have LEDs and return 0x802400FF (Pipe Stall).
             // Permanently disable EP_OUT commands to avoid stalling the dongle's USB engine or flooding retries.
             // Note: Transient timeouts (0x80240007) are ignored to preserve rumble for wired controllers that answer slowly.
-            s_x360_ep_out_stalls = 5;
+            s_pad->x360_ep_out_stalls = 5;
         }
     }
 }
@@ -644,10 +747,10 @@ static void init_xbox360_controller(libusb_device_handle* h, uint8_t interface_n
 
 
 static int switch_pro_send_and_wait(const uint8_t* tx, int tx_len, uint8_t expected_ack, int timeout_ms) {
-    if (!g_dev_handle || !p_sceUsbdInterruptTransfer || g_usb_state.endpoint_out == 0 || g_usb_state.endpoint_in == 0) return -1;
+    if (!s_pad->dev_handle || !p_sceUsbdInterruptTransfer || s_pad->st.endpoint_out == 0 || s_pad->st.endpoint_in == 0) return -1;
 
     int transferred = 0;
-    int r = p_sceUsbdInterruptTransfer(g_dev_handle, g_usb_state.endpoint_out, (uint8_t*)tx, tx_len, &transferred, 100);
+    int r = p_sceUsbdInterruptTransfer(s_pad->dev_handle, s_pad->st.endpoint_out, (uint8_t*)tx, tx_len, &transferred, 100);
     if (r != 0) {
         daemon_log(LOG_LEVEL_WARN, "Switch Pro send failed (ret=0x%08X)", r);
         return r;
@@ -657,7 +760,7 @@ static int switch_pro_send_and_wait(const uint8_t* tx, int tx_len, uint8_t expec
     uint8_t rx[64];
     while (daemon_sys_time_us() < end_time) {
         transferred = 0;
-        int in_ret = p_sceUsbdInterruptTransfer(g_dev_handle, g_usb_state.endpoint_in, rx, sizeof(rx), &transferred, 20);
+        int in_ret = p_sceUsbdInterruptTransfer(s_pad->dev_handle, s_pad->st.endpoint_in, rx, sizeof(rx), &transferred, 20);
         if (in_ret == 0 && transferred > 0) {
             daemon_log(LOG_LEVEL_INFO, "Switch Pro handshake recv [%d bytes]: rx[0]=0x%02X rx[1]=0x%02X",
                        transferred, rx[0], (transferred > 1 ? rx[1] : 0));
@@ -753,7 +856,7 @@ static bool is_official_nintendo_switch_pro(libusb_device_handle* h, const struc
 
 static void init_switch_pro_controller(libusb_device_handle* h, const struct libusb_device_descriptor* desc) {
     daemon_log(LOG_LEVEL_INFO, "Starting Switch Pro / Clone wake-up sequence...");
-    s_switch_pro_full_mode = false;
+    s_pad->switch_pro_full_mode = false;
 
     // 1. Distinguish official Nintendo from third-party clones:
     // Third-party Switch Pro clones (like Trust GXT Muta, Nyko, PowerA, Shanwan)
@@ -778,17 +881,17 @@ static void init_switch_pro_controller(libusb_device_handle* h, const struct lib
     // Drain any leftover input in the USB FIFO first
     for (int i = 0; i < 3; i++) {
         probe_len = 0;
-        int dr = p_sceUsbdInterruptTransfer(g_dev_handle, g_usb_state.endpoint_in, probe_rx, sizeof(probe_rx), &probe_len, 10);
+        int dr = p_sceUsbdInterruptTransfer(s_pad->dev_handle, s_pad->st.endpoint_in, probe_rx, sizeof(probe_rx), &probe_len, 10);
         if (dr != 0 || probe_len == 0) break;
     }
 
     // If device has no OUT endpoint, it is an input-only clone: do NOT attempt OUT transfers
-    if (g_usb_state.endpoint_out == 0) {
+    if (s_pad->st.endpoint_out == 0) {
         daemon_log(LOG_LEVEL_INFO, "Switch Pro / Clone has no OUT endpoint — skipping 0x80 wake-up handshake (passive mode)");
         return;
     }
 
-    s_switch_pro_full_mode = true;
+    s_pad->switch_pro_full_mode = true;
 
     // 2. Official Switch Pro USB Handshake (0x80 commands):
     // The 0x80 command packet is strictly 2 BYTES (u8 buf[2] = { 0x80, cmd }),
@@ -1127,8 +1230,57 @@ static bool probe_microsoft_os_descriptor(libusb_device_handle* h) {
     return false;
 }
 
+// Multi-USB: true when `dev` is already driven by one of our claimed pads.
+static bool usb_device_is_claimed(libusb_device* dev, const struct libusb_device_descriptor* desc,
+                                  libusb_device** list, ssize_t count) {
+    bool have_bus_addr = (p_sceUsbdGetBusNumber && p_sceUsbdGetDeviceAddress);
+    uint8_t bus = have_bus_addr ? p_sceUsbdGetBusNumber(dev) : 0;
+    uint8_t addr = have_bus_addr ? p_sceUsbdGetDeviceAddress(dev) : 0;
+    if (addr == 0 || addr > 127) have_bus_addr = false; // not a valid USB address: don't trust it
+    int claimed_same_id = 0;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        const UsbPad *p = &s_pads[i];
+        if (!p->st.connected || p == s_pad) continue;
+        if (p->cur_dev == dev) return true;
+        if (have_bus_addr && p->has_bus_addr && p->bus == bus && p->addr == addr) return true;
+        if (p->st.vid == desc->idVendor && p->st.pid == desc->idProduct) claimed_same_id++;
+    }
+    if (claimed_same_id == 0) return false;
+    // Same VID:PID already claimed: if there are not more such devices on the bus than pads
+    // we drive, this one must be one of ours (covers firmwares where device pointers change).
+    int on_bus_same_id = 0;
+    for (ssize_t i = 0; i < count; i++) {
+        struct libusb_device_descriptor d;
+        if (p_sceUsbdGetDeviceDescriptor(list[i], &d) == 0 &&
+            d.idVendor == desc->idVendor && d.idProduct == desc->idProduct) {
+            on_bus_same_id++;
+        }
+    }
+    return on_bus_same_id <= claimed_same_id;
+}
+
+static int scan_and_open_into_selected(void);
+static void usb_pad_send_rumble(uint8_t large_motor, uint8_t small_motor);
+
+// Look for one more controller on the bus and claim it into a free pad.
 static int scan_and_open(void) {
-    if (g_dev_handle != NULL) return 0;
+    int max_pads = g_daemon_config.multi_usb ? USB_MAX_PADS : 1;
+    if (usb_pads_in_use() >= max_pads) return 0;
+    UsbPad *free_pad = NULL;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (!s_pads[i].st.connected) { free_pad = &s_pads[i]; break; }
+    }
+    if (!free_pad) return 0;
+    UsbPad *prev = s_pad;
+    usb_pad_reset_fields(free_pad, free_pad->index);
+    usb_pad_select(free_pad);
+    int r = scan_and_open_into_selected();
+    usb_pad_select(prev);
+    return r;
+}
+
+static int scan_and_open_into_selected(void) {
+    if (s_pad->dev_handle != NULL) return 0;
     if (!p_sceUsbdGetDeviceList || !p_sceUsbdFreeDeviceList) return -1;
 
     libusb_device** list = NULL;
@@ -1259,6 +1411,11 @@ static int scan_and_open(void) {
         struct libusb_device_descriptor desc;
         if (p_sceUsbdGetDeviceDescriptor(dev, &desc) != 0) continue;
 
+        // Multi-USB: never touch a device another pad already claimed
+        if (usb_device_is_claimed(dev, &desc, list, count)) {
+            continue;
+        }
+
         // Skip non-gamepad HID peripherals (USB headsets, DACs, mice) already rejected on this bus session
         if (is_rejected_hid_device(desc.idVendor, desc.idProduct)) {
             continue;
@@ -1321,7 +1478,7 @@ static int scan_and_open(void) {
                         int ckr = p_sceUsbdClaimInterface(h, det.kbd_interface_num);
                         daemon_log(LOG_LEVEL_INFO, "Secondary Keyboard IF %d ClaimInterface = 0x%08X", det.kbd_interface_num, ckr);
                         if (ckr == 0) {
-                            s_claimed_kbd_interface = det.kbd_interface_num;
+                            s_pad->claimed_kbd_interface = det.kbd_interface_num;
                         }
                     }
                 }
@@ -1336,38 +1493,43 @@ static int scan_and_open(void) {
                         daemon_log(LOG_LEVEL_INFO, "SetInterfaceAltSetting(IF=%d, alt=%d) = 0x%08X", det.interface_num, det.alt_setting, as_ret);
                     }
 
-                    g_dev_handle = h;
-                    g_cur_dev = dev;
-                    g_claimed_interface = det.interface_num;
-                    g_usb_state.connected = true;
-                    g_usb_state.vid = desc.idVendor;
-                    g_usb_state.pid = desc.idProduct;
-                    g_usb_state.type = det.type;
-                    g_usb_state.endpoint_in = det.ep_in;
-                    g_usb_state.endpoint_out = det.ep_out;
-                    g_usb_state.is_wireless = det.is_wireless;
-                    g_usb_state.bInterval = det.bInterval;
-                    g_usb_state.wMaxPacketSize = det.wMaxPacketSize;
+                    s_pad->dev_handle = h;
+                    s_pad->cur_dev = dev;
+                    if (p_sceUsbdGetBusNumber && p_sceUsbdGetDeviceAddress) {
+                        s_pad->bus = p_sceUsbdGetBusNumber(dev);
+                        s_pad->addr = p_sceUsbdGetDeviceAddress(dev);
+                        s_pad->has_bus_addr = (s_pad->addr != 0 && s_pad->addr <= 127);
+                    }
+                    s_pad->claimed_interface = det.interface_num;
+                    s_pad->st.connected = true;
+                    s_pad->st.vid = desc.idVendor;
+                    s_pad->st.pid = desc.idProduct;
+                    s_pad->st.type = det.type;
+                    s_pad->st.endpoint_in = det.ep_in;
+                    s_pad->st.endpoint_out = det.ep_out;
+                    s_pad->st.is_wireless = det.is_wireless;
+                    s_pad->st.bInterval = det.bInterval;
+                    s_pad->st.wMaxPacketSize = det.wMaxPacketSize;
                     found = 1;
 
-                    s_usb_connect_time_us = daemon_sys_time_us();
-                    s_usb_is_reenum_ds4 = false;
+                    s_pad->connect_time_us = daemon_sys_time_us();
+                    s_pad->is_reenum_ds4 = false;
 
                     if (det.type == CONTROLLER_GENERIC_HID) {
                         if (!generic_hid_setup(h, desc.idVendor, desc.idProduct, det.interface_num, p_sceUsbdControlTransfer)) {
                             daemon_log(LOG_LEVEL_INFO, "Generic HID (0x%04X:0x%04X) rejected: not an active gamepad — blacklisting for this bus session and releasing interface",
                                        desc.idVendor, desc.idProduct);
                             add_rejected_hid_device(desc.idVendor, desc.idProduct);
-                            if (s_claimed_kbd_interface >= 0 && p_sceUsbdReleaseInterface) {
-                                p_sceUsbdReleaseInterface(h, s_claimed_kbd_interface);
-                                s_claimed_kbd_interface = -1;
+                            if (s_pad->claimed_kbd_interface >= 0 && p_sceUsbdReleaseInterface) {
+                                p_sceUsbdReleaseInterface(h, s_pad->claimed_kbd_interface);
+                                s_pad->claimed_kbd_interface = -1;
                             }
                             if (p_sceUsbdReleaseInterface) {
                                 p_sceUsbdReleaseInterface(h, det.interface_num);
                             }
                             p_sceUsbdClose(h);
-                            g_dev_handle = NULL;
-                            g_usb_state.connected = false;
+                            s_pad->dev_handle = NULL;
+                            s_pad->st.connected = false;
                             found = 0;
                             continue;
                         }
@@ -1375,28 +1537,28 @@ static int scan_and_open(void) {
 
                     const char* friendly_name = controller_friendly_name(det.type, desc.idVendor, desc.idProduct);
                     load_controller_remap_ini(desc.idVendor, desc.idProduct);
-                    write_status_file(true, det.type, desc.idVendor, desc.idProduct,
-                                      friendly_name,
-                                      (det.type == CONTROLLER_GENERIC_HID) ? generic_hid_get_nbuttons() : 16);
+                    s_pad->nbuttons = (det.type == CONTROLLER_GENERIC_HID) ? generic_hid_get_nbuttons() : 16;
+                    write_status_file();
 
-                    daemon_log(LOG_LEVEL_INFO, "Controller claimed: %s (VID:0x%04X PID:0x%04X, EP_IN:0x%02X, EP_OUT:0x%02X, interval=%dms, wireless=%d)",
-                               friendly_name, desc.idVendor, desc.idProduct, det.ep_in, det.ep_out, det.bInterval, det.is_wireless);
+                    daemon_log(LOG_LEVEL_INFO, "Controller claimed into USB pad %d: %s (VID:0x%04X PID:0x%04X, EP_IN:0x%02X, EP_OUT:0x%02X, interval=%dms, wireless=%d, bus=%u addr=%u)",
+                               s_pad->index, friendly_name, desc.idVendor, desc.idProduct, det.ep_in, det.ep_out, det.bInterval, det.is_wireless,
+                               (unsigned)s_pad->bus, (unsigned)s_pad->addr);
 
-                    memset(&s_last_ds4, 0, sizeof(s_last_ds4));
-                    s_last_ds4.leftStick.x = 128;
-                    s_last_ds4.leftStick.y = 128;
-                    s_last_ds4.rightStick.x = 128;
-                    s_last_ds4.rightStick.y = 128;
-                    s_last_ds4.connected = 1;
-                    s_last_ds4.count = 1;
+                    memset(&s_pad->last_ds4, 0, sizeof(s_pad->last_ds4));
+                    s_pad->last_ds4.leftStick.x = 128;
+                    s_pad->last_ds4.leftStick.y = 128;
+                    s_pad->last_ds4.rightStick.x = 128;
+                    s_pad->last_ds4.rightStick.y = 128;
+                    s_pad->last_ds4.connected = 1;
+                    s_pad->last_ds4.count = 1;
 
                     if (det.type == CONTROLLER_XBOX360) {
                         init_xbox360_controller(h, det.interface_num, det.ep_out, det.is_wireless);
                     } else if (det.type == CONTROLLER_XBOXONE) {
                         init_gip_controller();
                     } else if (det.type == CONTROLLER_DS3) {
-                        if (h && p_sceUsbdClearHalt && g_usb_state.endpoint_in) {
-                            p_sceUsbdClearHalt(h, g_usb_state.endpoint_in);
+                        if (h && p_sceUsbdClearHalt && s_pad->st.endpoint_in) {
+                            p_sceUsbdClearHalt(h, s_pad->st.endpoint_in);
                             daemon_sys_usleep(5000);
                         }
                         if (p_sceUsbdControlTransfer) {
@@ -1437,8 +1599,8 @@ static int scan_and_open(void) {
                             p_sceUsbdControlTransfer(h, 0x21, 0x09, 0x0201, det.interface_num, ds3_led, sizeof(ds3_led), 100);
                         }
                     } else if (det.type == CONTROLLER_DS4) {
-                        if (h && p_sceUsbdClearHalt && g_usb_state.endpoint_in) {
-                            p_sceUsbdClearHalt(h, g_usb_state.endpoint_in);
+                        if (h && p_sceUsbdClearHalt && s_pad->st.endpoint_in) {
+                            p_sceUsbdClearHalt(h, s_pad->st.endpoint_in);
                             daemon_sys_usleep(5000);
                         }
                         if (det.ep_out && p_sceUsbdInterruptTransfer) {
@@ -1453,40 +1615,42 @@ static int scan_and_open(void) {
                     } else if (det.type == CONTROLLER_SWITCH_PRO) {
                         init_switch_pro_controller(h, &desc);
                     } else if (det.type == CONTROLLER_DS4 && g_daemon_config.disable_speaker) {
-                        usb_driver_send_rumble(0, 0);
+                        usb_pad_send_rumble(0, 0);
                     } else if (det.type == CONTROLLER_GENERIC_HID && desc.idVendor == 0x046D) {
                         // Send initial Logitech lg2ff rumble stop (0xF3) so any latched motor state is cleared on claim
-                        usb_driver_send_rumble(0, 0);
+                        usb_pad_send_rumble(0, 0);
                     }
 
                     // Check if controller is still connected and alive after wake-up/handshake
                     if (p_sceUsbdCheckConnected && p_sceUsbdCheckConnected(h) != 0) {
                         daemon_log(LOG_LEVEL_WARN, "Controller detached during initialization handshake — aborting vpad allocation");
                         p_sceUsbdClose(h);
-                        g_dev_handle = NULL;
-                        g_usb_state.connected = false;
+                        s_pad->dev_handle = NULL;
+                        s_pad->st.connected = false;
                         found = 0;
+                        write_status_file();
                         continue;
                     }
 
                     // Initialize Virtual DualShock 4 (Type 1) ONLY once controller is confirmed ready!
                     // Note: vpad_slot_open may return -16 (EBUSY) during the 2.5s multi-controller settle guard,
                     // in which case usb_driver_poll_step() retries opening without blocking input reads.
-                    if (s_usb_vpad_slot < 0) {
-                        vpad_slot_open(VPAD_SOURCE_USB, &s_usb_vpad_slot);
+                    if (s_pad->vpad_slot < 0) {
+                        vpad_slot_open_dev(VPAD_SOURCE_USB, usb_pad_vpad_key(s_pad), &s_pad->vpad_slot);
                     }
-                    if (s_usb_vpad_slot >= 0) {
-                        vpad_send_data_slot(s_usb_vpad_slot, &s_last_ds4);
+                    if (s_pad->vpad_slot >= 0) {
+                        vpad_send_data_slot(s_pad->vpad_slot, &s_pad->last_ds4);
+                        write_status_file();
                     }
 
-                    int slot = (s_usb_vpad_slot >= 0) ? vpad_get_assigned_slot_num(s_usb_vpad_slot) : 1;
-                    if (s_usb_is_reenum_ds4) {
+                    int slot = (s_pad->vpad_slot >= 0) ? vpad_get_assigned_slot_num(s_pad->vpad_slot) : 1;
+                    if (s_pad->is_reenum_ds4) {
                         // Suppress notification: this is a multi-mode clone in DS4 personality
                         // during re-enumeration. The user will see the notification only after the
                         // controller settles in its final mode (e.g. Switch Pro).
                         daemon_log(LOG_LEVEL_INFO, "OneFamily: %s claimed (re-enumeration: suppressing notification)", friendly_name);
-                    } else if (slot == 2) {
-                        daemon_notify("OneFamily: %s (Player 2)", friendly_name);
+                    } else if (slot >= 2) {
+                        daemon_notify("OneFamily: %s (Player %d)", friendly_name, slot);
                     } else {
                         daemon_notify("OneFamily: %s Connected", friendly_name);
                     }
@@ -1532,8 +1696,8 @@ static void encode_switch_rumble(uint8_t* out, uint8_t motor_large, uint8_t moto
     out[3] = (uint8_t)(lf_amp & 0xFF);
 }
 
-void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
-    if (!g_dev_handle || !g_usb_state.connected || !p_sceUsbdInterruptTransfer) {
+static void usb_pad_send_rumble(uint8_t large_motor, uint8_t small_motor) {
+    if (!s_pad->dev_handle || !s_pad->st.connected || !p_sceUsbdInterruptTransfer) {
         return;
     }
     // Note: In-game rumble filtering is handled upstream in vpad.c via g_daemon_config.enable_rumble.
@@ -1541,13 +1705,13 @@ void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
     // can verify motor functionality regardless of in-game rumble configuration.
 
     // Switch input-only pads (PowerA, PDP, etc.) have no rumble hardware or endpoint OUT
-    if (g_usb_state.type == CONTROLLER_SWITCH) {
+    if (s_pad->st.type == CONTROLLER_SWITCH) {
         return;
     }
 
-    uint8_t ep = g_usb_state.endpoint_out;
+    uint8_t ep = s_pad->st.endpoint_out;
     if (ep == 0) {
-        ep = (g_usb_state.type == CONTROLLER_XBOXONE) ? 0x02 : 0x01;
+        ep = (s_pad->st.type == CONTROLLER_XBOXONE) ? 0x02 : 0x01;
     }
 
     // Use a timeout >= endpoint bInterval (5ms on GameSir Cyclone 2, 8ms on Switch Pro, 10ms on Logitech)
@@ -1556,52 +1720,51 @@ void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
 
     // Do not spam synchronous disk I/O on dynamic rumble steps to avoid thread latency
     int transferred = 0;
-    if (g_usb_state.type == CONTROLLER_XBOX360) {
-        if (g_usb_state.is_wireless) {
+    if (s_pad->st.type == CONTROLLER_XBOX360) {
+        if (s_pad->st.is_wireless) {
             // Wireless Xbox 360 Receiver Rumble (12 bytes)
             uint8_t pkt12[12] = {
                 0x00, 0x01, 0x0F, 0xC0,
                 0x00, large_motor, small_motor, 0x00,
                 0x00, 0x00, 0x00, 0x00
             };
-            p_sceUsbdInterruptTransfer(g_dev_handle, ep, pkt12, sizeof(pkt12), &transferred, rumble_timeout_ms);
+            p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, pkt12, sizeof(pkt12), &transferred, rumble_timeout_ms);
         } else {
-            if (s_x360_ep_out_stalls >= 5) {
+            if (s_pad->x360_ep_out_stalls >= 5) {
                 // If endpoint OUT is permanently stalled on this controller, avoid flooding
                 return;
             }
             uint8_t pkt[8] = { 0x00, 0x08, 0x00, large_motor, small_motor, 0x00, 0x00, 0x00 };
-            int ret = p_sceUsbdInterruptTransfer(g_dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms);
+            int ret = p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms);
             if (ret != 0) {
                 if (ret == 0x802400FF || ret == 0x80240009) {
-                    s_x360_ep_out_stalls += 2;
+                    s_pad->x360_ep_out_stalls += 2;
                 }
                 uint8_t pkt4[4] = { 0x00, 0x04, large_motor, small_motor };
-                int ret4 = p_sceUsbdInterruptTransfer(g_dev_handle, ep, pkt4, sizeof(pkt4), &transferred, rumble_timeout_ms);
+                int ret4 = p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, pkt4, sizeof(pkt4), &transferred, rumble_timeout_ms);
                 if (ret4 != 0) {
-                    s_x360_ep_out_stalls += 3;
+                    s_pad->x360_ep_out_stalls += 3;
                 } else {
-                    s_x360_ep_out_stalls = 0;
+                    s_pad->x360_ep_out_stalls = 0;
                 }
             } else {
-                s_x360_ep_out_stalls = 0;
+                s_pad->x360_ep_out_stalls = 0;
             }
         }
-    } else if (g_usb_state.type == CONTROLLER_XBOXONE) {
-        if (s_xone_ep_out_stalls >= 5) {
+    } else if (s_pad->st.type == CONTROLLER_XBOXONE) {
+        if (s_pad->xone_ep_out_stalls >= 5) {
             return;
         }
         // If user disabled rumble, only permit stop commands (lg=0, sm=0)
         if (!g_daemon_config.enable_rumble && (large_motor > 0 || small_motor > 0)) {
             return;
         }
-        static uint8_t s_xone_seq = 0;
         // Standard Microsoft GIP / Linux xpad.c Xbox One rumble packet (13 bytes)
         // Motor mask 0x0C selects Left Grip (0x04) and Right Grip (0x08) motors.
         // Motor mask 0x0F enables all motors; 0x0C targets grip motors exclusively
         // ensuring 3rd-party controllers without trigger motors (e.g. PowerA) never stall or reject.
         uint8_t pkt[13] = {
-            0x09, 0x00, s_xone_seq++, 0x09,
+            0x09, 0x00, s_pad->xone_seq++, 0x09,
             0x00, 0x0C, // Mode 0x00, Motor select: 0x04 (Left grip) | 0x08 (Right grip) = 0x0C
             0x00, 0x00, // Left/Right trigger motors: 0x00 (not present on 3rd-party)
             large_motor, // Left heavy grip motor (0..255)
@@ -1610,21 +1773,21 @@ void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
             0x00, // Delay
             0x00  // Repeat count (0 = continuous until next packet)
         };
-        int ret = p_sceUsbdInterruptTransfer(g_dev_handle, ep, pkt, sizeof(pkt), &transferred, 20);
+        int ret = p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, pkt, sizeof(pkt), &transferred, 20);
         if (ret != 0) {
             // Issue #94: Ignore transient USB timeouts (0x80240007) so Xbox One vibration is never permanently disabled
             if (ret == 0x802400FF || ret == 0x80240009) {
-                s_xone_ep_out_stalls += 2;
+                s_pad->xone_ep_out_stalls += 2;
                 if (p_sceUsbdClearHalt) {
-                    p_sceUsbdClearHalt(g_dev_handle, ep);
+                    p_sceUsbdClearHalt(s_pad->dev_handle, ep);
                 }
             } else if (ret != 0x80240007 && ret != -7) {
-                s_xone_ep_out_stalls++;
+                s_pad->xone_ep_out_stalls++;
             }
         } else {
-            s_xone_ep_out_stalls = 0;
+            s_pad->xone_ep_out_stalls = 0;
         }
-    } else if (g_usb_state.type == CONTROLLER_DS3) {
+    } else if (s_pad->st.type == CONTROLLER_DS3) {
         uint8_t pkt[49];
         memcpy(pkt, s_ds3_output_template, sizeof(pkt));
         pkt[2] = (small_motor > 0) ? 0xFE : 0x00;
@@ -1633,27 +1796,26 @@ void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
         pkt[5] = large_motor;
         int sent = 0;
         if (ep != 0) {
-            if (p_sceUsbdInterruptTransfer(g_dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms) == 0) {
+            if (p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms) == 0) {
                 sent = 1;
             }
         }
         if (!sent && p_sceUsbdControlTransfer) {
-            p_sceUsbdControlTransfer(g_dev_handle, 0x21, 0x09, 0x0201, g_claimed_interface, pkt, sizeof(pkt), 15);
+            p_sceUsbdControlTransfer(s_pad->dev_handle, 0x21, 0x09, 0x0201, s_pad->claimed_interface, pkt, sizeof(pkt), 15);
         }
-    } else if (g_usb_state.type == CONTROLLER_SWITCH_PRO) {
-        if (!s_switch_pro_full_mode || ep == 0) {
+    } else if (s_pad->st.type == CONTROLLER_SWITCH_PRO) {
+        if (!s_pad->switch_pro_full_mode || ep == 0) {
             return;
         }
         uint8_t pkt[10];
-        static uint8_t s_switch_rumble_cnt = 0;
         memset(pkt, 0, sizeof(pkt));
         pkt[0] = 0x10; // Output report ID: Rumble only
-        pkt[1] = s_switch_rumble_cnt++ & 0x0F;
+        pkt[1] = s_pad->switch_rumble_cnt++ & 0x0F;
         encode_switch_rumble(&pkt[2], large_motor, small_motor); // Left motor
         encode_switch_rumble(&pkt[6], large_motor, small_motor); // Right motor
 
-        p_sceUsbdInterruptTransfer(g_dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms);
-    } else if (g_usb_state.type == CONTROLLER_STADIA) {
+        p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms);
+    } else if (s_pad->st.type == CONTROLLER_STADIA) {
         // Stadia Rumble Output Report (Report ID 0x05, 5 bytes)
         // [0] = 0x05
         // [1..2] = strong_magnitude (16-bit LE, 0..65535)
@@ -1669,15 +1831,15 @@ void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
         };
         int sent = 0;
         if (ep != 0) {
-            if (p_sceUsbdInterruptTransfer(g_dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms) == 0) {
+            if (p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, pkt, sizeof(pkt), &transferred, rumble_timeout_ms) == 0) {
                 sent = 1;
             }
         }
         if (!sent && p_sceUsbdControlTransfer) {
-            p_sceUsbdControlTransfer(g_dev_handle, 0x21, 0x09, 0x0205, g_claimed_interface, pkt, sizeof(pkt), 10);
+            p_sceUsbdControlTransfer(s_pad->dev_handle, 0x21, 0x09, 0x0205, s_pad->claimed_interface, pkt, sizeof(pkt), 10);
         }
-    } else if (g_usb_state.type == CONTROLLER_DS4) {
-        if (s_ds4_ep_out_stalls >= 5) {
+    } else if (s_pad->st.type == CONTROLLER_DS4) {
+        if (s_pad->ds4_ep_out_stalls >= 5) {
             return;
         }
         DS4OutputReport pkt;
@@ -1691,25 +1853,51 @@ void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
         pkt.motor_left = large_motor;
         pkt.lightbar_blue = 255; // Default blue LED
         if (ep != 0) {
-            int ret = p_sceUsbdInterruptTransfer(g_dev_handle, ep, (uint8_t*)&pkt, sizeof(pkt), &transferred, rumble_timeout_ms);
+            int ret = p_sceUsbdInterruptTransfer(s_pad->dev_handle, ep, (uint8_t*)&pkt, sizeof(pkt), &transferred, rumble_timeout_ms);
             if (ret != 0) {
                 if (ret == 0x802400FF || ret == 0x80240009) {
-                    s_ds4_ep_out_stalls += 2;
+                    s_pad->ds4_ep_out_stalls += 2;
                     if (p_sceUsbdClearHalt) {
-                        p_sceUsbdClearHalt(g_dev_handle, ep);
+                        p_sceUsbdClearHalt(s_pad->dev_handle, ep);
                     }
                 }
             } else {
-                s_ds4_ep_out_stalls = 0;
+                s_pad->ds4_ep_out_stalls = 0;
             }
         } else if (p_sceUsbdControlTransfer) {
-            p_sceUsbdControlTransfer(g_dev_handle, 0x21, 0x09, 0x0205, g_claimed_interface, (unsigned char*)&pkt, sizeof(pkt), 10);
+            p_sceUsbdControlTransfer(s_pad->dev_handle, 0x21, 0x09, 0x0205, s_pad->claimed_interface, (unsigned char*)&pkt, sizeof(pkt), 10);
         }
-    } else if (g_usb_state.type == CONTROLLER_GENERIC_HID) {
-        generic_hid_send_rumble(g_dev_handle, g_usb_state.vid, g_usb_state.pid,
-                                g_usb_state.endpoint_out, g_claimed_interface,
+    } else if (s_pad->st.type == CONTROLLER_GENERIC_HID) {
+        generic_hid_send_rumble(s_pad->dev_handle, s_pad->st.vid, s_pad->st.pid,
+                                s_pad->st.endpoint_out, s_pad->claimed_interface,
                                 large_motor, small_motor,
                                 p_sceUsbdInterruptTransfer, p_sceUsbdControlTransfer);
+    }
+}
+
+// Companion app vibration test: rumble every claimed USB pad.
+void usb_driver_send_rumble(uint8_t large_motor, uint8_t small_motor) {
+    UsbPad *prev = s_pad;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected) {
+            usb_pad_select(&s_pads[i]);
+            usb_pad_send_rumble(large_motor, small_motor);
+        }
+    }
+    usb_pad_select(prev);
+}
+
+// Game rumble: route to the USB pad that owns this virtual DualShock 4 slot.
+void usb_driver_send_rumble_vslot(int vpad_slot, uint8_t large_motor, uint8_t small_motor) {
+    if (vpad_slot < 0) return;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected && s_pads[i].vpad_slot == vpad_slot) {
+            UsbPad *prev = s_pad;
+            usb_pad_select(&s_pads[i]);
+            usb_pad_send_rumble(large_motor, small_motor);
+            usb_pad_select(prev);
+            return;
+        }
     }
 }
 
@@ -1741,11 +1929,16 @@ static bool is_current_device_present_on_bus(void) {
     for (ssize_t i = 0; i < count; i++) {
         struct libusb_device_descriptor desc;
         if (p_sceUsbdGetDeviceDescriptor && p_sceUsbdGetDeviceDescriptor(list[i], &desc) == 0) {
-            if (desc.idVendor == g_usb_state.vid && desc.idProduct == g_usb_state.pid) {
+            if (desc.idVendor == s_pad->st.vid && desc.idProduct == s_pad->st.pid) {
+                // Multi-USB: with two identical pads, VID:PID alone can't tell which one left
+                if (s_pad->has_bus_addr && p_sceUsbdGetBusNumber && p_sceUsbdGetDeviceAddress &&
+                    (p_sceUsbdGetBusNumber(list[i]) != s_pad->bus || p_sceUsbdGetDeviceAddress(list[i]) != s_pad->addr)) {
+                    continue;
+                }
                 found = true;
                 break;
             }
-        } else if (list[i] == g_cur_dev) {
+        } else if (list[i] == s_pad->cur_dev) {
             found = true;
             break;
         }
@@ -1755,23 +1948,29 @@ static bool is_current_device_present_on_bus(void) {
 }
 
 int usb_driver_init(void) {
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        usb_pad_reset_fields(&s_pads[i], i);
+    }
+    usb_pad_select(&s_pads[0]);
     if (load_usbd() != 0) {
         return -1;
     }
 
     translator_init(&s_trans_cfg);
-    vpad_set_rumble_callback(usb_driver_send_rumble);
+    vpad_set_rumble_callback(usb_driver_send_rumble_vslot);
     daemon_log(LOG_LEVEL_INFO, "USB Driver initialized successfully, ready for main loop polling");
+    daemon_log(LOG_LEVEL_INFO, "OneFamily ES multi-USB build: up to %d USB pads (multi_usb=%d)",
+               USB_MAX_PADS, g_daemon_config.multi_usb);
     return 0;
 }
 
 static void apply_universal_shortcuts(OrbisPadData* ds4) {
     int combo_mod = g_daemon_config.touchpad_combo_modifier;
     if (combo_mod == CONFIG_COMBO_MOD_DISABLED) {
-        s_share_combo_active = false;
-        s_share_was_down = false;
-        s_share_hold_forwarded = false;
-        s_share_tap_until_us = 0;
+        s_pad->share_combo_active = false;
+        s_pad->share_was_down = false;
+        s_pad->share_hold_forwarded = false;
+        s_pad->share_tap_until_us = 0;
         return;
     }
 
@@ -1780,28 +1979,28 @@ static void apply_universal_shortcuts(OrbisPadData* ds4) {
     bool mod_phys_down = (ds4->buttons & mod_bit) != 0;
 
     if (combo_mod == CONFIG_COMBO_MOD_SHARE) {
-        if (mod_phys_down && !s_share_was_down) {
-            s_share_was_down = true;
-            s_share_down_since_us = now_us;
-            s_share_combo_active = false;
-            s_share_hold_forwarded = false;
-            s_share_tap_until_us = 0;
-        } else if (!mod_phys_down && s_share_was_down) {
-            s_share_was_down = false;
-            if (!s_share_combo_active && !s_share_hold_forwarded) {
-                s_share_tap_until_us = now_us + 80000ULL;
+        if (mod_phys_down && !s_pad->share_was_down) {
+            s_pad->share_was_down = true;
+            s_pad->share_down_since_us = now_us;
+            s_pad->share_combo_active = false;
+            s_pad->share_hold_forwarded = false;
+            s_pad->share_tap_until_us = 0;
+        } else if (!mod_phys_down && s_pad->share_was_down) {
+            s_pad->share_was_down = false;
+            if (!s_pad->share_combo_active && !s_pad->share_hold_forwarded) {
+                s_pad->share_tap_until_us = now_us + 80000ULL;
             }
-            s_share_combo_active = false;
-            s_share_hold_forwarded = false;
+            s_pad->share_combo_active = false;
+            s_pad->share_hold_forwarded = false;
         }
     } else {
-        s_share_was_down = false;
-        s_share_hold_forwarded = false;
-        s_share_tap_until_us = 0;
+        s_pad->share_was_down = false;
+        s_pad->share_hold_forwarded = false;
+        s_pad->share_tap_until_us = 0;
     }
 
     if (mod_phys_down) {
-        bool eval_combos = (combo_mod == CONFIG_COMBO_MOD_L3) || !s_share_hold_forwarded;
+        bool eval_combos = (combo_mod == CONFIG_COMBO_MOD_L3) || !s_pad->share_hold_forwarded;
         bool combo_matched = false;
         if (eval_combos) {
             int rx_delta = (int)ds4->rightStick.x - 128;
@@ -1887,24 +2086,24 @@ static void apply_universal_shortcuts(OrbisPadData* ds4) {
         }
 
         if (combo_matched) {
-            s_share_combo_active = true;
-        } else if (s_share_combo_active) {
+            s_pad->share_combo_active = true;
+        } else if (s_pad->share_combo_active) {
             // Asynchronous release de-ghosting: suppress modifier until released
             ds4->buttons &= ~mod_bit;
-        } else if (combo_mod == CONFIG_COMBO_MOD_SHARE && !s_share_hold_forwarded) {
-            if ((now_us - s_share_down_since_us) >= 600000ULL) {
-                s_share_hold_forwarded = true;
+        } else if (combo_mod == CONFIG_COMBO_MOD_SHARE && !s_pad->share_hold_forwarded) {
+            if ((now_us - s_pad->share_down_since_us) >= 600000ULL) {
+                s_pad->share_hold_forwarded = true;
             } else {
                 ds4->buttons &= ~DS4_BUTTON_SHARE;
             }
         }
     } else {
-        s_share_combo_active = false;
-        if (combo_mod == CONFIG_COMBO_MOD_SHARE && s_share_tap_until_us != 0) {
-            if (now_us < s_share_tap_until_us) {
+        s_pad->share_combo_active = false;
+        if (combo_mod == CONFIG_COMBO_MOD_SHARE && s_pad->share_tap_until_us != 0) {
+            if (now_us < s_pad->share_tap_until_us) {
                 ds4->buttons |= DS4_BUTTON_SHARE;
             } else {
-                s_share_tap_until_us = 0;
+                s_pad->share_tap_until_us = 0;
             }
         }
     }
@@ -1912,35 +2111,35 @@ static void apply_universal_shortcuts(OrbisPadData* ds4) {
 
 static void update_deferred_share_keepalive(uint64_t now_us) {
     if (g_daemon_config.touchpad_combo_modifier != CONFIG_COMBO_MOD_SHARE) return;
-    if (s_share_tap_until_us != 0) {
-        if (now_us < s_share_tap_until_us) {
-            s_last_ds4.buttons |= DS4_BUTTON_SHARE;
+    if (s_pad->share_tap_until_us != 0) {
+        if (now_us < s_pad->share_tap_until_us) {
+            s_pad->last_ds4.buttons |= DS4_BUTTON_SHARE;
         } else {
-            s_share_tap_until_us = 0;
-            s_last_ds4.buttons &= ~DS4_BUTTON_SHARE;
+            s_pad->share_tap_until_us = 0;
+            s_pad->last_ds4.buttons &= ~DS4_BUTTON_SHARE;
         }
-    } else if (s_share_was_down && !s_share_combo_active) {
-        if (s_share_hold_forwarded || (now_us - s_share_down_since_us) >= 600000ULL) {
-            s_share_hold_forwarded = true;
-            s_last_ds4.buttons |= DS4_BUTTON_SHARE;
+    } else if (s_pad->share_was_down && !s_pad->share_combo_active) {
+        if (s_pad->share_hold_forwarded || (now_us - s_pad->share_down_since_us) >= 600000ULL) {
+            s_pad->share_hold_forwarded = true;
+            s_pad->last_ds4.buttons |= DS4_BUTTON_SHARE;
         }
     }
 }
 
 static void handle_pad_input_and_send(const OrbisPadData* ds4) {
     OrbisPadData out_ds4 = *ds4;
-    if (s_remap_rule_count > 0) {
+    if (s_pad->remap_rule_count > 0) {
         uint32_t orig_btns = out_ds4.buttons;
         uint32_t new_btns  = orig_btns;
-        for (int i = 0; i < s_remap_rule_count; i++) {
-            new_btns &= ~s_remap_rules[i].src_bit;
+        for (int i = 0; i < s_pad->remap_rule_count; i++) {
+            new_btns &= ~s_pad->remap_rules[i].src_bit;
         }
-        for (int i = 0; i < s_remap_rule_count; i++) {
-            if (orig_btns & s_remap_rules[i].src_bit) {
-                new_btns |= s_remap_rules[i].dst_bit;
-                if (s_remap_rules[i].dst_bit == DS4_BUTTON_L2 && out_ds4.analogButtons.l2 == 0) {
+        for (int i = 0; i < s_pad->remap_rule_count; i++) {
+            if (orig_btns & s_pad->remap_rules[i].src_bit) {
+                new_btns |= s_pad->remap_rules[i].dst_bit;
+                if (s_pad->remap_rules[i].dst_bit == DS4_BUTTON_L2 && out_ds4.analogButtons.l2 == 0) {
                     out_ds4.analogButtons.l2 = 255;
-                } else if (s_remap_rules[i].dst_bit == DS4_BUTTON_R2 && out_ds4.analogButtons.r2 == 0) {
+                } else if (s_pad->remap_rules[i].dst_bit == DS4_BUTTON_R2 && out_ds4.analogButtons.r2 == 0) {
                     out_ds4.analogButtons.r2 = 255;
                 }
             }
@@ -1949,31 +2148,45 @@ static void handle_pad_input_and_send(const OrbisPadData* ds4) {
     }
     apply_universal_shortcuts(&out_ds4);
 
-    s_last_ds4 = out_ds4;
-    if (s_usb_vpad_slot >= 0) {
-        vpad_send_data_slot(s_usb_vpad_slot, &out_ds4);
+    s_pad->last_ds4 = out_ds4;
+    if (s_pad->vpad_slot >= 0) {
+        vpad_send_data_slot(s_pad->vpad_slot, &out_ds4);
     }
 }
+
+static bool s_multi_active = false; // more than one USB pad claimed: use short read timeouts
+
+static void usb_pad_poll(void);
 
 void usb_driver_poll_step(void) {
     uint64_t now_us = daemon_sys_time_us();
 
-    // 1. If disconnected, rescan USB bus at throttled pace (every 1.5 seconds)
-    if (!g_usb_state.connected || g_dev_handle == NULL) {
-        if (now_us - s_last_rescan_us >= 1500000ULL) {
-            s_last_rescan_us = now_us;
-            scan_and_open();
-        }
-        return;
+    // 1. Rescan the USB bus at a throttled pace (every 1.5 seconds) while there is room for
+    //    another pad. With multi_usb = 0 this only happens while no pad is claimed (original behaviour).
+    int max_pads = g_daemon_config.multi_usb ? USB_MAX_PADS : 1;
+    if (usb_pads_in_use() < max_pads && now_us - s_last_rescan_us >= 1500000ULL) {
+        s_last_rescan_us = now_us;
+        scan_and_open();
     }
 
+    // 2. Service every claimed pad in turn
+    s_multi_active = (usb_pads_in_use() > 1);
+    UsbPad *prev = s_pad;
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected && s_pads[i].dev_handle != NULL) {
+            usb_pad_select(&s_pads[i]);
+            usb_pad_poll();
+        }
+    }
+    usb_pad_select(prev);
+}
+
+static void usb_pad_poll(void) {
     // Retry deferred virtual pad slot open if a settle guard delayed allocation at USB connect
-    if (s_usb_vpad_slot < 0) {
-        if (vpad_slot_open(VPAD_SOURCE_USB, &s_usb_vpad_slot) == 0 && s_usb_vpad_slot >= 0) {
-            vpad_send_data_slot(s_usb_vpad_slot, &s_last_ds4);
-            write_status_file(true, g_usb_state.type, g_usb_state.vid, g_usb_state.pid,
-                              controller_friendly_name(g_usb_state.type, g_usb_state.vid, g_usb_state.pid),
-                              (g_usb_state.type == CONTROLLER_GENERIC_HID) ? generic_hid_get_nbuttons() : 16);
+    if (s_pad->vpad_slot < 0) {
+        if (vpad_slot_open_dev(VPAD_SOURCE_USB, usb_pad_vpad_key(s_pad), &s_pad->vpad_slot) == 0 && s_pad->vpad_slot >= 0) {
+            vpad_send_data_slot(s_pad->vpad_slot, &s_pad->last_ds4);
+            write_status_file();
         }
     }
 
@@ -1982,49 +2195,55 @@ void usb_driver_poll_step(void) {
     memset(rx, 0, sizeof(rx));
     int transferred = 0;
     int read_len = sizeof(rx);
-    if (g_usb_state.type == CONTROLLER_XBOX360) {
-        read_len = (g_usb_state.wMaxPacketSize >= 20 && g_usb_state.wMaxPacketSize <= 64) ? g_usb_state.wMaxPacketSize : 32;
-    } else if (g_usb_state.type == CONTROLLER_DUALSENSE ||
-        g_usb_state.type == CONTROLLER_DS4 ||
-        g_usb_state.type == CONTROLLER_DS3 ||
-        g_usb_state.type == CONTROLLER_STADIA ||
-        g_usb_state.type == CONTROLLER_SWITCH_PRO ||
-        g_usb_state.type == CONTROLLER_SWITCH) {
+    if (s_pad->st.type == CONTROLLER_XBOX360) {
+        read_len = (s_pad->st.wMaxPacketSize >= 20 && s_pad->st.wMaxPacketSize <= 64) ? s_pad->st.wMaxPacketSize : 32;
+    } else if (s_pad->st.type == CONTROLLER_DUALSENSE ||
+        s_pad->st.type == CONTROLLER_DS4 ||
+        s_pad->st.type == CONTROLLER_DS3 ||
+        s_pad->st.type == CONTROLLER_STADIA ||
+        s_pad->st.type == CONTROLLER_SWITCH_PRO ||
+        s_pad->st.type == CONTROLLER_SWITCH) {
         read_len = 64; // DualSense, DS4, DS3, Stadia, and Switch Pro endpoints have wMaxPacketSize = 64 bytes
-    } else if (g_usb_state.type == CONTROLLER_GENERIC_HID) {
-        if (g_usb_state.wMaxPacketSize > 0 && g_usb_state.wMaxPacketSize <= 64) {
-            read_len = g_usb_state.wMaxPacketSize;
+    } else if (s_pad->st.type == CONTROLLER_GENERIC_HID) {
+        if (s_pad->st.wMaxPacketSize > 0 && s_pad->st.wMaxPacketSize <= 64) {
+            read_len = s_pad->st.wMaxPacketSize;
         } else {
             read_len = 64; // Safe fallback
         }
     }
     // Timeout: 8ms for high-polling (bInterval < 4ms) and Xbox One, 16ms for standard 125Hz/250Hz controllers (as in v1.2.1)
-    int poll_timeout_ms = (g_usb_state.type == CONTROLLER_XBOXONE || (g_usb_state.bInterval > 0 && g_usb_state.bInterval < 4)) ? 8 : 16;
+    int poll_timeout_ms = (s_pad->st.type == CONTROLLER_XBOXONE || (s_pad->st.bInterval > 0 && s_pad->st.bInterval < 4)) ? 8 : 16;
+    if (s_multi_active) {
+        // Multi-USB: pads are read one after another in the same loop, so an idle pad (Xbox pads
+        // only report on change) must not hold the others back. The device keeps its report until
+        // the next poll, so a short timeout only delays it by one loop (~4 ms).
+        poll_timeout_ms = 2;
+    }
     uint64_t xfer_start_us = daemon_sys_time_us();
-    int ret = p_sceUsbdInterruptTransfer(g_dev_handle, g_usb_state.endpoint_in, rx, read_len, &transferred, poll_timeout_ms);
+    int ret = p_sceUsbdInterruptTransfer(s_pad->dev_handle, s_pad->st.endpoint_in, rx, read_len, &transferred, poll_timeout_ms);
     uint64_t xfer_dur_us = daemon_sys_time_us() - xfer_start_us;
 
     // High-Polling USB FIFO Drain (Issue #24):
     // Only drain already-queued packets when initial xfer completed fast (< 2000 us),
     // and abort immediately if a drain xfer approaches its timeout (>= 400 us) so we never block waiting for future frames.
-    bool is_high_polling = (g_usb_state.bInterval > 0 && g_usb_state.bInterval < 4);
-    bool should_drain = (is_high_polling || g_usb_state.type == CONTROLLER_XBOXONE);
+    bool is_high_polling = (s_pad->st.bInterval > 0 && s_pad->st.bInterval < 4);
+    bool should_drain = (is_high_polling || s_pad->st.type == CONTROLLER_XBOXONE);
     if (ret == 0 && should_drain && xfer_dur_us < 2000ULL &&
-        ((g_usb_state.type == CONTROLLER_XBOX360 && transferred >= 14) ||
-         (g_usb_state.type == CONTROLLER_XBOXONE && transferred >= 4))) {
+        ((s_pad->st.type == CONTROLLER_XBOX360 && transferred >= 14) ||
+         (s_pad->st.type == CONTROLLER_XBOXONE && transferred >= 4))) {
         uint8_t next_rx[128];
         int next_transferred = 0;
         int drain_count = 0;
         int max_drain = is_high_polling ? 4 : 6;
-        uint8_t xone_burst_btn_low = (g_usb_state.type == CONTROLLER_XBOXONE && rx[0] == XBOXONE_REPORT_INPUT && transferred >= 5) ? rx[4] : 0;
-        uint8_t xone_burst_btn_high = (g_usb_state.type == CONTROLLER_XBOXONE && rx[0] == XBOXONE_REPORT_INPUT && transferred >= 6) ? rx[5] : 0;
+        uint8_t xone_burst_btn_low = (s_pad->st.type == CONTROLLER_XBOXONE && rx[0] == XBOXONE_REPORT_INPUT && transferred >= 5) ? rx[4] : 0;
+        uint8_t xone_burst_btn_high = (s_pad->st.type == CONTROLLER_XBOXONE && rx[0] == XBOXONE_REPORT_INPUT && transferred >= 6) ? rx[5] : 0;
         while (drain_count < max_drain) {
             uint64_t d_start = daemon_sys_time_us();
-            int drain_ret = p_sceUsbdInterruptTransfer(g_dev_handle, g_usb_state.endpoint_in, next_rx, read_len, &next_transferred, 1);
+            int drain_ret = p_sceUsbdInterruptTransfer(s_pad->dev_handle, s_pad->st.endpoint_in, next_rx, read_len, &next_transferred, 1);
             uint64_t d_dur = daemon_sys_time_us() - d_start;
             if (drain_ret == 0 && next_transferred > 0) {
-                if (g_usb_state.type == CONTROLLER_XBOX360) {
-                    if (g_usb_state.is_wireless) {
+                if (s_pad->st.type == CONTROLLER_XBOX360) {
+                    if (s_pad->st.is_wireless) {
                         // Wireless receiver report
                         if (next_transferred >= 24 && next_rx[1] == 0x01 && next_rx[4] == XBOX360_REPORT_INPUT) {
                             memcpy(rx, next_rx, next_transferred);
@@ -2032,7 +2251,7 @@ void usb_driver_poll_step(void) {
                         } else {
                             // Non-input RF report (keepalive 0x00, status 0x0F, announce, etc.)
                             if (next_rx[0] & 0x08) {
-                                s_x360_wireless_present = (next_rx[1] & 0x80) ? 1 : 0;
+                                s_pad->x360_wireless_present = (next_rx[1] & 0x80) ? 1 : 0;
                             }
                             // Only overwrite rx if rx is not already holding a valid input report
                             if (!(transferred >= 24 && rx[1] == 0x01 && rx[4] == XBOX360_REPORT_INPUT)) {
@@ -2045,7 +2264,7 @@ void usb_driver_poll_step(void) {
                         memcpy(rx, next_rx, next_transferred);
                         transferred = next_transferred;
                     }
-                } else if (g_usb_state.type == CONTROLLER_XBOXONE) {
+                } else if (s_pad->st.type == CONTROLLER_XBOXONE) {
                     if (next_rx[0] == XBOXONE_REPORT_INPUT && next_transferred >= 6) {
                         // Accumulate button/D-pad transitions so short taps in the burst are never skipped
                         xone_burst_btn_low |= next_rx[4];
@@ -2062,7 +2281,7 @@ void usb_driver_poll_step(void) {
                             send_gip_ack(ack_pkt, sizeof(ack_pkt));
                         }
                         uint8_t gval = (next_transferred >= 5) ? next_rx[4] : next_rx[3];
-                        s_xboxone_guide = (gval & 0x01) ? 1 : 0;
+                        s_pad->xboxone_guide = (gval & 0x01) ? 1 : 0;
                         // Only overwrite rx if rx is not already holding a valid input report
                         if (!(rx[0] == XBOXONE_REPORT_INPUT && transferred >= 6)) {
                             memcpy(rx, next_rx, next_transferred);
@@ -2097,20 +2316,20 @@ void usb_driver_poll_step(void) {
         // Apply latched burst buttons to the final input report:
         // Analog sticks and triggers remain at the newest real-time snapshot,
         // while any button or D-pad tap that occurred during the burst is guaranteed to be held for this 4ms frame.
-        if (g_usb_state.type == CONTROLLER_XBOXONE && rx[0] == XBOXONE_REPORT_INPUT && transferred >= 6) {
+        if (s_pad->st.type == CONTROLLER_XBOXONE && rx[0] == XBOXONE_REPORT_INPUT && transferred >= 6) {
             rx[4] |= xone_burst_btn_low;
             rx[5] |= xone_burst_btn_high;
         }
     }
 
     if (ret == 0 && transferred > 0) {
-        s_consecutive_disconnects = 0;
-        s_consecutive_transfer_errors = 0;
-        s_consecutive_timeouts = 0;
-        if (!s_logged_first_report) {
+        s_pad->consecutive_disconnects = 0;
+        s_pad->consecutive_transfer_errors = 0;
+        s_pad->consecutive_timeouts = 0;
+        if (!s_pad->logged_first_report) {
             daemon_log(LOG_LEVEL_INFO, "USB first input report received (%d bytes) from %s",
-                       transferred, controller_type_to_str(g_usb_state.type));
-            s_logged_first_report = 1;
+                       transferred, controller_type_to_str(s_pad->st.type));
+            s_pad->logged_first_report = 1;
         }
 
         OrbisPadData ds4;
@@ -2120,7 +2339,7 @@ void usb_driver_poll_step(void) {
         s_trans_cfg.stick_deadzone = g_daemon_config.stick_deadzone;
         s_trans_cfg.trigger_threshold = g_daemon_config.trigger_threshold;
 
-        if (g_usb_state.type == CONTROLLER_SWITCH || g_usb_state.type == CONTROLLER_SWITCH_PRO) {
+        if (s_pad->st.type == CONTROLLER_SWITCH || s_pad->st.type == CONTROLLER_SWITCH_PRO) {
             s_trans_cfg.swap_ab = (g_daemon_config.switch_positional == 0);
             s_trans_cfg.swap_xy = (g_daemon_config.switch_positional == 0);
             s_trans_cfg.invert_left_y = 0;
@@ -2133,22 +2352,22 @@ void usb_driver_poll_step(void) {
             s_trans_cfg.invert_right_y = 1;
         }
 
-        if (g_usb_state.type == CONTROLLER_XBOX360 && transferred >= 14) {
-            if (s_logged_x360_report < 5) {
+        if (s_pad->st.type == CONTROLLER_XBOX360 && transferred >= 14) {
+            if (s_pad->logged_x360_report < 5) {
                 daemon_log(LOG_LEVEL_INFO, "Xbox 360 report [%d bytes, wireless=%d]: rx[0]=0x%02X rx[1]=0x%02X rx[2]=0x%02X rx[3]=0x%02X",
-                           transferred, g_usb_state.is_wireless, rx[0], rx[1], rx[2], rx[3]);
-                s_logged_x360_report++;
+                           transferred, s_pad->st.is_wireless, rx[0], rx[1], rx[2], rx[3]);
+                s_pad->logged_x360_report++;
             }
 
             const Xbox360Report* x360 = NULL;
             Xbox360Report temp_report;
 
-            if (g_usb_state.is_wireless) {
+            if (s_pad->st.is_wireless) {
                 // Linux xpad360w: byte 0 bit 3 (rx[0] & 0x08) indicates a presence change event
                 if (rx[0] & 0x08) {
                     int pad_present = (rx[1] & 0x80) ? 1 : 0;
-                    if (pad_present != s_x360_wireless_present) {
-                        s_x360_wireless_present = pad_present;
+                    if (pad_present != s_pad->x360_wireless_present) {
+                        s_pad->x360_wireless_present = pad_present;
                         daemon_log(LOG_LEVEL_INFO, "Xbox 360 Wireless pad %s (slot %d, flags=0x%02X)",
                                    pad_present ? "Connected" : "Disconnected / Idle", rx[0] & 0x03, rx[1]);
                         if (!pad_present) {
@@ -2169,7 +2388,7 @@ void usb_driver_poll_step(void) {
                 if (transferred >= 24 && rx[1] == 0x01 && rx[4] == XBOX360_REPORT_INPUT) {
                     x360 = (const Xbox360Report*)(&rx[4]);
                 }
-            } else if (!g_usb_state.is_wireless && rx[0] == XBOX360_REPORT_INPUT) {
+            } else if (!s_pad->st.is_wireless && rx[0] == XBOX360_REPORT_INPUT) {
                 // Wired Xbox 360 report (Linux xpad style: accepts any report starting with type 0x00)
                 if (transferred < (int)sizeof(Xbox360Report)) {
                     memset(&temp_report, 0, sizeof(temp_report));
@@ -2186,8 +2405,8 @@ void usb_driver_poll_step(void) {
             if (x360 != NULL) {
                 translator_convert(x360, &ds4, &s_trans_cfg);
                 int guide_pressed = (x360->buttons_high & XBOX360_GUIDE) ? 1 : 0;
-                if (guide_pressed != s_last_guide_pressed) {
-                    s_last_guide_pressed = guide_pressed;
+                if (guide_pressed != s_pad->last_guide_pressed) {
+                    s_pad->last_guide_pressed = guide_pressed;
                     daemon_log(LOG_LEVEL_INFO, "Xbox 360 Guide button %s (mask=0x%08X)",
                                guide_pressed ? "PRESSED" : "RELEASED", get_guide_button_mask());
                 }
@@ -2196,7 +2415,7 @@ void usb_driver_poll_step(void) {
                 }
                 handle_pad_input_and_send(&ds4);
             }
-        } else if (g_usb_state.type == CONTROLLER_XBOXONE && transferred >= 4) {
+        } else if (s_pad->st.type == CONTROLLER_XBOXONE && transferred >= 4) {
             if (rx[0] == XBOXONE_REPORT_INPUT && transferred >= 14) {
                 XboxOneReport xone_padded;
                 const XboxOneReport* xone_ptr = (const XboxOneReport*)rx;
@@ -2205,14 +2424,14 @@ void usb_driver_poll_step(void) {
                     memcpy(&xone_padded, rx, (size_t)transferred);
                     xone_ptr = &xone_padded;
                 }
-                if (s_logged_xone_report < 5) {
+                if (s_pad->logged_xone_report < 5) {
                     daemon_log(LOG_LEVEL_INFO, "Xbox One report [%d bytes]: b_lo=0x%02X b_hi=0x%02X lt=%u rt=%u",
                                transferred, xone_ptr->buttons_low, xone_ptr->buttons_high,
                                (unsigned)xone_ptr->left_trigger, (unsigned)xone_ptr->right_trigger);
-                    s_logged_xone_report++;
+                    s_pad->logged_xone_report++;
                 }
                 translator_convert_xboxone(xone_ptr, &ds4, &s_trans_cfg);
-                if (s_xboxone_guide) {
+                if (s_pad->xboxone_guide) {
                     ds4.buttons |= get_guide_button_mask();
                 }
                 handle_pad_input_and_send(&ds4);
@@ -2227,19 +2446,19 @@ void usb_driver_poll_step(void) {
 
                 uint8_t gval = (transferred >= 5) ? rx[4] : rx[3];
                 int guide_pressed = (gval & 0x01) ? 1 : 0;
-                if (guide_pressed != s_last_guide_pressed) {
-                    s_last_guide_pressed = guide_pressed;
+                if (guide_pressed != s_pad->last_guide_pressed) {
+                    s_pad->last_guide_pressed = guide_pressed;
                     daemon_log(LOG_LEVEL_INFO, "Xbox One Guide button %s (val=0x%02X, len=%d, mask=0x%08X)",
                                guide_pressed ? "PRESSED" : "RELEASED", gval, transferred, get_guide_button_mask());
                 }
-                s_xboxone_guide = guide_pressed;
-                s_last_ds4.buttons &= ~(DS4_BUTTON_PS | DS4_BUTTON_TOUCHPAD | DS4_BUTTON_SHARE);
-                if (s_xboxone_guide) {
-                    s_last_ds4.buttons |= get_guide_button_mask();
+                s_pad->xboxone_guide = guide_pressed;
+                s_pad->last_ds4.buttons &= ~(DS4_BUTTON_PS | DS4_BUTTON_TOUCHPAD | DS4_BUTTON_SHARE);
+                if (s_pad->xboxone_guide) {
+                    s_pad->last_ds4.buttons |= get_guide_button_mask();
                 }
-                s_last_ds4.timestamp = daemon_sys_time_us();
-                if (s_usb_vpad_slot >= 0) {
-                    vpad_send_data_slot(s_usb_vpad_slot, &s_last_ds4);
+                s_pad->last_ds4.timestamp = daemon_sys_time_us();
+                if (s_pad->vpad_slot >= 0) {
+                    vpad_send_data_slot(s_pad->vpad_slot, &s_pad->last_ds4);
                 }
             } else {
                 // Handle general GIP control / status / announce packets requiring host ACK
@@ -2257,14 +2476,14 @@ void usb_driver_poll_step(void) {
                     send_gip_announce_response();
                 }
             }
-        } else if (g_usb_state.type == CONTROLLER_SWITCH && transferred >= sizeof(SwitchInputOnlyReport)) {
+        } else if (s_pad->st.type == CONTROLLER_SWITCH && transferred >= sizeof(SwitchInputOnlyReport)) {
             translator_convert_switch((const SwitchInputOnlyReport*)rx, &ds4, &s_trans_cfg);
             const SwitchInputOnlyReport* sw = (const SwitchInputOnlyReport*)rx;
             if (sw->buttons1 & SWITCH_BTN_HOME) {
                 ds4.buttons |= get_guide_button_mask();
             }
             handle_pad_input_and_send(&ds4);
-        } else if (g_usb_state.type == CONTROLLER_SWITCH_PRO && transferred >= (int)sizeof(SwitchInputOnlyReport)) {
+        } else if (s_pad->st.type == CONTROLLER_SWITCH_PRO && transferred >= (int)sizeof(SwitchInputOnlyReport)) {
             static int s_logged_sw_report = 0;
             if (s_logged_sw_report < 10) {
                 daemon_log(LOG_LEVEL_INFO, "Switch Pro report [%d bytes]: rx[0]=0x%02X b3=0x%02X b4=0x%02X b5=0x%02X",
@@ -2319,7 +2538,7 @@ void usb_driver_poll_step(void) {
                 }
                 handle_pad_input_and_send(&ds4);
             }
-        } else if (g_usb_state.type == CONTROLLER_DS3 && transferred >= 10) {
+        } else if (s_pad->st.type == CONTROLLER_DS3 && transferred >= 10) {
             DS3Report ds3_pkt;
             const DS3Report* ds3_report = NULL;
             if (rx[0] == 0x01 && transferred >= (int)sizeof(DS3Report)) {
@@ -2337,7 +2556,7 @@ void usb_driver_poll_step(void) {
                 translator_convert_ds3(ds3_report, &ds4, &s_trans_cfg);
                 handle_pad_input_and_send(&ds4);
             }
-        } else if (g_usb_state.type == CONTROLLER_STADIA && transferred >= 9) {
+        } else if (s_pad->st.type == CONTROLLER_STADIA && transferred >= 9) {
             static int s_logged_stadia_report = 0;
             if (s_logged_stadia_report < 10) {
                 daemon_log(LOG_LEVEL_INFO, "Stadia report [%d bytes]: rx[0]=0x%02X rx[1]=0x%02X rx[2]=0x%02X rx[3]=0x%02X",
@@ -2369,7 +2588,7 @@ void usb_driver_poll_step(void) {
 
                 handle_pad_input_and_send(&ds4);
             }
-        } else if (g_usb_state.type == CONTROLLER_DS4 && transferred >= 10) {
+        } else if (s_pad->st.type == CONTROLLER_DS4 && transferred >= 10) {
             static int s_logged_ds4_report = 0;
             if (s_logged_ds4_report < 10) {
                 daemon_log(LOG_LEVEL_INFO, "DS4 report [%d bytes]: rx[0]=0x%02X rx[1]=0x%02X rx[2]=0x%02X rx[3]=0x%02X",
@@ -2391,11 +2610,11 @@ void usb_driver_poll_step(void) {
                 translator_convert_ds4(ds4_report, &ds4, &s_trans_cfg);
                 handle_pad_input_and_send(&ds4);
             }
-        } else if (g_usb_state.type == CONTROLLER_GENERIC_HID && transferred > 0) {
-            if (s_logged_generic_report < 10) {
+        } else if (s_pad->st.type == CONTROLLER_GENERIC_HID && transferred > 0) {
+            if (s_pad->logged_generic_report < 10) {
                 daemon_log(LOG_LEVEL_INFO, "Generic HID report [%d bytes]: rx[0]=0x%02X rx[1]=0x%02X rx[2]=0x%02X rx[3]=0x%02X",
                            transferred, rx[0], (transferred > 1 ? rx[1] : 0), (transferred > 2 ? rx[2] : 0), (transferred > 3 ? rx[3] : 0));
-                s_logged_generic_report++;
+                s_pad->logged_generic_report++;
             }
 
             if (generic_hid_parse_report(rx, transferred, &ds4, &s_trans_cfg)) {
@@ -2409,138 +2628,140 @@ void usb_driver_poll_step(void) {
         // while Orbis OS is suspending the USB stack blocks Rest Mode entry.
         if (ret == 0x80240004 || ret == -4) {
             daemon_log(LOG_LEVEL_INFO, "USB controller removed or system entering Rest Mode (ret=0x%08X) — releasing immediately", ret);
-            s_consecutive_disconnects = 0;
-            s_consecutive_timeouts = 0;
-            s_consecutive_transfer_errors = 0;
+            s_pad->consecutive_disconnects = 0;
+            s_pad->consecutive_timeouts = 0;
+            s_pad->consecutive_transfer_errors = 0;
             close_controller();
             return;
         }
 
-        if (p_sceUsbdCheckConnected != NULL && p_sceUsbdCheckConnected(g_dev_handle) != 0) {
-            s_consecutive_disconnects++;
-            if (s_consecutive_disconnects >= 3) {
+        if (p_sceUsbdCheckConnected != NULL && p_sceUsbdCheckConnected(s_pad->dev_handle) != 0) {
+            s_pad->consecutive_disconnects++;
+            if (s_pad->consecutive_disconnects >= 3) {
                 daemon_log(LOG_LEVEL_INFO, "USB controller physical disconnect confirmed via CheckConnected (ret=0x%08X, count=%d)",
-                           ret, s_consecutive_disconnects);
-                s_consecutive_disconnects = 0;
-                s_consecutive_timeouts = 0;
-                s_consecutive_transfer_errors = 0;
+                           ret, s_pad->consecutive_disconnects);
+                s_pad->consecutive_disconnects = 0;
+                s_pad->consecutive_timeouts = 0;
+                s_pad->consecutive_transfer_errors = 0;
                 close_controller();
                 return;
             }
         } else {
-            s_consecutive_disconnects = 0;
+            s_pad->consecutive_disconnects = 0;
         }
 
         if (ret == 0x80240007 || ret == -7) {
-            s_consecutive_timeouts++;
+            s_pad->consecutive_timeouts++;
             // Active bus presence probe: if device has timed out for ~30 consecutive polls (~500ms),
             // verify if the device is still physically enumerated on the USB bus.
-            if (s_consecutive_timeouts >= 30) {
+            if (s_pad->consecutive_timeouts >= 30 &&
+                (daemon_sys_time_us() - s_pad->last_presence_probe_us) >= 500000ULL) {
+                s_pad->last_presence_probe_us = daemon_sys_time_us();
                 if (!is_current_device_present_on_bus()) {
                     daemon_log(LOG_LEVEL_INFO, "USB controller physical disconnect confirmed (device gone from bus)");
-                    s_consecutive_timeouts = 0;
-                    s_consecutive_transfer_errors = 0;
+                    s_pad->consecutive_timeouts = 0;
+                    s_pad->consecutive_transfer_errors = 0;
                     close_controller();
                     return;
                 }
                 // Controller is still present on the bus, just idle
-                s_consecutive_timeouts = 0;
+                s_pad->consecutive_timeouts = 0;
             }
 
             // Normal USB interrupt timeout: keep 250 Hz stream alive with last known state
-            if (s_last_ds4.connected && s_usb_vpad_slot >= 0 && vpad_slot_is_active(s_usb_vpad_slot)) {
+            if (s_pad->last_ds4.connected && s_pad->vpad_slot >= 0 && vpad_slot_is_active(s_pad->vpad_slot)) {
                 uint64_t now_to = daemon_sys_time_us();
                 update_deferred_share_keepalive(now_to);
-                s_last_ds4.timestamp = now_to;
-                vpad_send_data_slot(s_usb_vpad_slot, &s_last_ds4);
+                s_pad->last_ds4.timestamp = now_to;
+                vpad_send_data_slot(s_pad->vpad_slot, &s_pad->last_ds4);
             }
         } else if (ret != 0) {
-            s_consecutive_transfer_errors++;
-            if (g_usb_state.type == CONTROLLER_XBOX360 || g_usb_state.type == CONTROLLER_XBOXONE) {
+            s_pad->consecutive_transfer_errors++;
+            if (s_pad->st.type == CONTROLLER_XBOX360 || s_pad->st.type == CONTROLLER_XBOXONE) {
                 static int s_logged_xb_err = 0;
                 if (s_logged_xb_err < 10) {
                     daemon_log(LOG_LEVEL_WARN, "%s interrupt transfer returned 0x%08X (ep=0x%02X, count=%d)",
-                               controller_type_to_str(g_usb_state.type), ret, g_usb_state.endpoint_in, s_consecutive_transfer_errors);
+                               controller_type_to_str(s_pad->st.type), ret, s_pad->st.endpoint_in, s_pad->consecutive_transfer_errors);
                     s_logged_xb_err++;
                 }
                 int is_ep_error = (ret == 0x80240009 || ret == 0x802400FF);
-                if (is_ep_error && p_sceUsbdClearHalt && (s_consecutive_transfer_errors == 1 || s_consecutive_transfer_errors % 25 == 0)) {
+                if (is_ep_error && p_sceUsbdClearHalt && (s_pad->consecutive_transfer_errors == 1 || s_pad->consecutive_transfer_errors % 25 == 0)) {
                     daemon_log(LOG_LEVEL_WARN, "%s EP_IN error 0x%08X — attempting ClearHalt recovery (count=%d)",
-                               controller_type_to_str(g_usb_state.type), ret, s_consecutive_transfer_errors);
-                    p_sceUsbdClearHalt(g_dev_handle, g_usb_state.endpoint_in);
+                               controller_type_to_str(s_pad->st.type), ret, s_pad->consecutive_transfer_errors);
+                    p_sceUsbdClearHalt(s_pad->dev_handle, s_pad->st.endpoint_in);
                     daemon_sys_usleep(10000);
                 }
-            } else if (g_usb_state.type == CONTROLLER_SWITCH_PRO || g_usb_state.type == CONTROLLER_SWITCH) {
+            } else if (s_pad->st.type == CONTROLLER_SWITCH_PRO || s_pad->st.type == CONTROLLER_SWITCH) {
                 static int s_logged_sw_err = 0;
                 if (s_logged_sw_err < 10) {
                     daemon_log(LOG_LEVEL_WARN, "Switch Pro interrupt transfer returned 0x%08X (ep=0x%02X, count=%d)",
-                               ret, g_usb_state.endpoint_in, s_consecutive_transfer_errors);
+                               ret, s_pad->st.endpoint_in, s_pad->consecutive_transfer_errors);
                     s_logged_sw_err++;
                 }
                 int is_ep_error = (ret == 0x80240009 || ret == 0x802400FF);
-                if (is_ep_error && p_sceUsbdClearHalt && (s_consecutive_transfer_errors == 1 || s_consecutive_transfer_errors % 25 == 0)) {
+                if (is_ep_error && p_sceUsbdClearHalt && (s_pad->consecutive_transfer_errors == 1 || s_pad->consecutive_transfer_errors % 25 == 0)) {
                     daemon_log(LOG_LEVEL_WARN, "Switch Pro EP_IN error 0x%08X — attempting ClearHalt recovery (count=%d)",
-                               ret, s_consecutive_transfer_errors);
-                    p_sceUsbdClearHalt(g_dev_handle, g_usb_state.endpoint_in);
+                               ret, s_pad->consecutive_transfer_errors);
+                    p_sceUsbdClearHalt(s_pad->dev_handle, s_pad->st.endpoint_in);
                     daemon_sys_usleep(10000);
                 }
-            } else if (g_usb_state.type == CONTROLLER_STADIA) {
+            } else if (s_pad->st.type == CONTROLLER_STADIA) {
                 static int s_logged_st_err = 0;
                 if (s_logged_st_err < 10) {
                     daemon_log(LOG_LEVEL_WARN, "Stadia interrupt transfer returned 0x%08X (ep=0x%02X, count=%d)",
-                               ret, g_usb_state.endpoint_in, s_consecutive_transfer_errors);
+                               ret, s_pad->st.endpoint_in, s_pad->consecutive_transfer_errors);
                     s_logged_st_err++;
                 }
                 int is_ep_error = (ret == 0x80240009 || ret == 0x802400FF);
-                if (is_ep_error && p_sceUsbdClearHalt && (s_consecutive_transfer_errors == 1 || s_consecutive_transfer_errors % 25 == 0)) {
+                if (is_ep_error && p_sceUsbdClearHalt && (s_pad->consecutive_transfer_errors == 1 || s_pad->consecutive_transfer_errors % 25 == 0)) {
                     daemon_log(LOG_LEVEL_WARN, "Stadia EP_IN error 0x%08X — attempting ClearHalt recovery (count=%d)",
-                               ret, s_consecutive_transfer_errors);
-                    p_sceUsbdClearHalt(g_dev_handle, g_usb_state.endpoint_in);
+                               ret, s_pad->consecutive_transfer_errors);
+                    p_sceUsbdClearHalt(s_pad->dev_handle, s_pad->st.endpoint_in);
                     daemon_sys_usleep(10000);
                 }
-            } else if (g_usb_state.type == CONTROLLER_DS4) {
+            } else if (s_pad->st.type == CONTROLLER_DS4) {
                 static int s_logged_ds4_err = 0;
                 if (s_logged_ds4_err < 10) {
                     daemon_log(LOG_LEVEL_WARN, "DualShock 4 interrupt transfer returned 0x%08X (ep=0x%02X, count=%d)",
-                               ret, g_usb_state.endpoint_in, s_consecutive_transfer_errors);
+                               ret, s_pad->st.endpoint_in, s_pad->consecutive_transfer_errors);
                     s_logged_ds4_err++;
                 }
                 int is_ep_error = (ret == 0x80240009 || ret == 0x802400FF);
-                if (is_ep_error && p_sceUsbdClearHalt && (s_consecutive_transfer_errors == 1 || s_consecutive_transfer_errors % 25 == 0)) {
+                if (is_ep_error && p_sceUsbdClearHalt && (s_pad->consecutive_transfer_errors == 1 || s_pad->consecutive_transfer_errors % 25 == 0)) {
                     daemon_log(LOG_LEVEL_WARN, "DualShock 4 EP_IN error 0x%08X — attempting ClearHalt recovery (count=%d)",
-                               ret, s_consecutive_transfer_errors);
-                    p_sceUsbdClearHalt(g_dev_handle, g_usb_state.endpoint_in);
+                               ret, s_pad->consecutive_transfer_errors);
+                    p_sceUsbdClearHalt(s_pad->dev_handle, s_pad->st.endpoint_in);
                     daemon_sys_usleep(10000);
                 }
-            } else if (g_usb_state.type == CONTROLLER_DS3) {
+            } else if (s_pad->st.type == CONTROLLER_DS3) {
                 static int s_logged_ds3_err = 0;
                 if (s_logged_ds3_err < 10) {
                     daemon_log(LOG_LEVEL_WARN, "DualShock 3 interrupt transfer returned 0x%08X (ep=0x%02X, count=%d)",
-                               ret, g_usb_state.endpoint_in, s_consecutive_transfer_errors);
+                               ret, s_pad->st.endpoint_in, s_pad->consecutive_transfer_errors);
                     s_logged_ds3_err++;
                 }
                 int is_ep_error = (ret == 0x80240009 || ret == 0x802400FF);
-                if (is_ep_error && p_sceUsbdClearHalt && (s_consecutive_transfer_errors == 1 || s_consecutive_transfer_errors % 25 == 0)) {
+                if (is_ep_error && p_sceUsbdClearHalt && (s_pad->consecutive_transfer_errors == 1 || s_pad->consecutive_transfer_errors % 25 == 0)) {
                     daemon_log(LOG_LEVEL_WARN, "DualShock 3 EP_IN error 0x%08X — attempting ClearHalt recovery (count=%d)",
-                               ret, s_consecutive_transfer_errors);
-                    p_sceUsbdClearHalt(g_dev_handle, g_usb_state.endpoint_in);
+                               ret, s_pad->consecutive_transfer_errors);
+                    p_sceUsbdClearHalt(s_pad->dev_handle, s_pad->st.endpoint_in);
                     daemon_sys_usleep(10000);
                 }
-            } else if (g_usb_state.type == CONTROLLER_GENERIC_HID) {
+            } else if (s_pad->st.type == CONTROLLER_GENERIC_HID) {
                 static int s_logged_gen_err = 0;
                 if (s_logged_gen_err < 10) {
                     daemon_log(LOG_LEVEL_WARN, "Generic HID interrupt transfer returned 0x%08X (ep=0x%02X, count=%d)",
-                               ret, g_usb_state.endpoint_in, s_consecutive_transfer_errors);
+                               ret, s_pad->st.endpoint_in, s_pad->consecutive_transfer_errors);
                     s_logged_gen_err++;
                 }
                 int is_ep_error = (ret == 0x80240009 || ret == 0x802400FF);
-                if (is_ep_error && p_sceUsbdClearHalt && (s_consecutive_transfer_errors == 1 || s_consecutive_transfer_errors % 10 == 0)) {
+                if (is_ep_error && p_sceUsbdClearHalt && (s_pad->consecutive_transfer_errors == 1 || s_pad->consecutive_transfer_errors % 10 == 0)) {
                     // Skip ClearHalt for Logitech controllers (VID 0x046D) due to LG_NOGET hardware quirk:
                     // EP0 control requests while active crash the internal microcontroller.
-                    if (g_usb_state.vid != 0x046D) {
+                    if (s_pad->st.vid != 0x046D) {
                         daemon_log(LOG_LEVEL_WARN, "Generic HID EP_IN error 0x%08X — attempting ClearHalt recovery (count=%d)",
-                                   ret, s_consecutive_transfer_errors);
-                        p_sceUsbdClearHalt(g_dev_handle, g_usb_state.endpoint_in);
+                                   ret, s_pad->consecutive_transfer_errors);
+                        p_sceUsbdClearHalt(s_pad->dev_handle, s_pad->st.endpoint_in);
                         daemon_sys_usleep(10000);
                     }
                 }
@@ -2548,36 +2769,36 @@ void usb_driver_poll_step(void) {
 
             // Check if device has persistent transfer failures
             int max_allowed_errors = 100;
-            if (g_usb_state.type == CONTROLLER_GENERIC_HID) {
+            if (s_pad->st.type == CONTROLLER_GENERIC_HID) {
                 max_allowed_errors = 250;
-            } else if (g_usb_state.type == CONTROLLER_DS4) {
+            } else if (s_pad->st.type == CONTROLLER_DS4) {
                 max_allowed_errors = 25;
             }
-            if (s_consecutive_transfer_errors >= max_allowed_errors) {
+            if (s_pad->consecutive_transfer_errors >= max_allowed_errors) {
                 daemon_log(LOG_LEVEL_INFO, "Closing controller after persistent transfer failure (ret=0x%08X, err_count=%d)",
-                           ret, s_consecutive_transfer_errors);
-                s_consecutive_transfer_errors = 0;
-                s_consecutive_disconnects = 0;
+                           ret, s_pad->consecutive_transfer_errors);
+                s_pad->consecutive_transfer_errors = 0;
+                s_pad->consecutive_disconnects = 0;
                 close_controller();
             } else {
                 // Prevent "ghost phase" during USB transfer error loops: after 3 consecutive transfer errors
                 // (e.g. pipe stall 0x802400FF), neutralize held buttons and sticks so the game never latches
                 // the last pressed direction or button while the endpoint recovers or closes.
-                if (s_consecutive_transfer_errors >= 3) {
-                    s_last_ds4.buttons = 0;
-                    s_last_ds4.analogButtons.l2 = 0;
-                    s_last_ds4.analogButtons.r2 = 0;
-                    s_last_ds4.leftStick.x = 128;
-                    s_last_ds4.leftStick.y = 128;
-                    s_last_ds4.rightStick.x = 128;
-                    s_last_ds4.rightStick.y = 128;
+                if (s_pad->consecutive_transfer_errors >= 3) {
+                    s_pad->last_ds4.buttons = 0;
+                    s_pad->last_ds4.analogButtons.l2 = 0;
+                    s_pad->last_ds4.analogButtons.r2 = 0;
+                    s_pad->last_ds4.leftStick.x = 128;
+                    s_pad->last_ds4.leftStick.y = 128;
+                    s_pad->last_ds4.rightStick.x = 128;
+                    s_pad->last_ds4.rightStick.y = 128;
                 }
                 // Keep 250 Hz alive with neutral/last state during transient error recovery
-                if (s_last_ds4.connected && s_usb_vpad_slot >= 0 && vpad_slot_is_active(s_usb_vpad_slot)) {
+                if (s_pad->last_ds4.connected && s_pad->vpad_slot >= 0 && vpad_slot_is_active(s_pad->vpad_slot)) {
                     uint64_t now_err = daemon_sys_time_us();
                     update_deferred_share_keepalive(now_err);
-                    s_last_ds4.timestamp = now_err;
-                    vpad_send_data_slot(s_usb_vpad_slot, &s_last_ds4);
+                    s_pad->last_ds4.timestamp = now_err;
+                    vpad_send_data_slot(s_pad->vpad_slot, &s_pad->last_ds4);
                 }
             }
         }
@@ -2585,12 +2806,31 @@ void usb_driver_poll_step(void) {
 }
 
 void usb_driver_shutdown(void) {
-    close_controller();
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected || s_pads[i].dev_handle != NULL) {
+            usb_pad_select(&s_pads[i]);
+            close_controller();
+        }
+    }
+    usb_pad_select(&s_pads[0]);
     if (p_sceUsbdExit) {
         p_sceUsbdExit();
     }
 }
 
 bool usb_driver_is_connected(void) {
-    return g_usb_state.connected;
+    return usb_pads_in_use() > 0;
+}
+
+int usb_driver_connected_count(void) {
+    return usb_pads_in_use();
+}
+
+bool usb_driver_high_poll_active(void) {
+    for (int i = 0; i < USB_MAX_PADS; i++) {
+        if (s_pads[i].st.connected && s_pads[i].st.bInterval > 0 && s_pads[i].st.bInterval < 4) {
+            return true;
+        }
+    }
+    return false;
 }
