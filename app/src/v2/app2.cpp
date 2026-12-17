@@ -7,7 +7,7 @@
 #include <math.h>
 #include <algorithm>
 
-#define APP_VERSION "2.4-beta2"
+#define APP_VERSION "2.4-multiusb2"
 #define BASE_VERSION "1.2.4-beta2"
 
 enum { G_CROSS = 0, G_CIRCLE, G_SQUARE, G_TRIANGLE, G_PILL, G_DPAD, G_DPAD_UD, G_DPAD_LR };

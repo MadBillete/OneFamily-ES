@@ -2,7 +2,7 @@
 
 Todas las versiones parten de OneFamily v1.2.4-beta2 (rama `dev` de [ChiricoG/OneFamily](https://github.com/ChiricoG/OneFamily), commit `3204427`).
 
-## v2.4-beta2 (prueba)
+## v2.4-multiusb2 (prueba, varios mandos USB)
 - La v2.4-beta1 congeló la PS4 al activar el JB con dos mandos USB conectados. Esta beta es para encontrar la causa:
   - El registro del daemon se guarda en disco después de cada línea, así se conserva aunque haya que apagar la consola a la fuerza.
   - Más líneas de registro en cada paso al conectar un mando USB.
