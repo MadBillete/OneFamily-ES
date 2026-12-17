@@ -2,6 +2,11 @@
 
 Todas las versiones parten de OneFamily v1.2.4-beta2 (rama `dev` de [ChiricoG/OneFamily](https://github.com/ChiricoG/OneFamily), commit `3204427`).
 
+## v2.4-beta2 (prueba)
+- Mando de **Xbox 360 con cable**: si la consola no deja tomar el mando, el daemon lo reintenta y lo apunta en `/data/onefamily/onefamily.log` (antes fallaba sin dejar rastro).
+- Si el mando de 360 no manda datos en los primeros 2 segundos, se repite el saludo inicial (LED de jugador 1).
+- El log anota los primeros paquetes cortos del mando de 360 y las interfaces de cualquier dispositivo USB de tipo «vendor» que no se reconozca, para poder añadir clones nuevos.
+
 ## v2.4-beta1 (prueba)
 - **Varios mandos USB a la vez** (hasta 4): cada mando USB o receptor 2.4G recibe su propio mando virtual y su propio jugador, como ya pasaba con los DualSense por Bluetooth. Cambio en el daemon de OneFamily (`usb_driver.c`, `generic_hid.c`, `translator.c`, `vpad.c`).
 - La vibración de cada juego va al mando correcto; la prueba de vibración de la app hace vibrar todos los mandos USB.

@@ -48,6 +48,9 @@ typedef struct {
     OrbisPadData          last_ds4;
     int                   logged_first_report;
     int                   logged_x360_report;
+    int                   logged_x360_short;
+    bool                  x360_got_input;
+    bool                  x360_rewoken;
     int                   logged_xone_report;
     int                   logged_generic_report;
     int                   last_guide_pressed;
@@ -1259,6 +1262,39 @@ static bool usb_device_is_claimed(libusb_device* dev, const struct libusb_device
     return on_bus_same_id <= claimed_same_id;
 }
 
+// OneFamily ES: log claim problems once per VID:PID per bus change (no log spam on rescans)
+#define MAX_CLAIM_FAIL_LOGGED 8
+static uint32_t s_claim_fail_logged[MAX_CLAIM_FAIL_LOGGED];
+static int s_claim_fail_logged_count = 0;
+static bool should_log_claim_fail(uint16_t vid, uint16_t pid) {
+    uint32_t key = ((uint32_t)vid << 16) | pid;
+    for (int i = 0; i < s_claim_fail_logged_count; i++) {
+        if (s_claim_fail_logged[i] == key) return false;
+    }
+    if (s_claim_fail_logged_count < MAX_CLAIM_FAIL_LOGGED) {
+        s_claim_fail_logged[s_claim_fail_logged_count++] = key;
+    }
+    return true;
+}
+
+// OneFamily ES: dump the interfaces of a vendor-class device nobody recognized, so an
+// unsupported XInput variant can be identified from the user's log.
+static void log_unrecognized_vendor_device(libusb_device* dev, const struct libusb_device_descriptor* desc) {
+    struct libusb_config_descriptor* cfg = NULL;
+    daemon_log(LOG_LEVEL_INFO, "Unrecognized vendor-class device VID:0x%04X PID:0x%04X", desc->idVendor, desc->idProduct);
+    if (usbd_get_active_config_descriptor(dev, &cfg) != 0 || cfg == NULL) return;
+    for (int i = 0; i < cfg->bNumInterfaces; i++) {
+        const struct libusb_interface* intf = &cfg->interface[i];
+        for (int a = 0; a < intf->num_altsetting; a++) {
+            const struct libusb_interface_descriptor* alt = &intf->altsetting[a];
+            daemon_log(LOG_LEVEL_INFO, "  IF %d alt %d: class=0x%02X sub=0x%02X proto=0x%02X eps=%d",
+                       alt->bInterfaceNumber, alt->bAlternateSetting, alt->bInterfaceClass,
+                       alt->bInterfaceSubClass, alt->bInterfaceProtocol, alt->bNumEndpoints);
+        }
+    }
+    usbd_free_config_descriptor(cfg);
+}
+
 static int scan_and_open_into_selected(void);
 static void usb_pad_send_rumble(uint8_t large_motor, uint8_t small_motor);
 
@@ -1393,6 +1429,7 @@ static int scan_and_open_into_selected(void) {
         }
         s_rejected_hid_count = write_idx;
         s_cached_sony_result = -1;
+        s_claim_fail_logged_count = 0;
 
         daemon_log(LOG_LEVEL_INFO, "USB Bus topology change detected (%d devices on bus):", (int)count);
         for (int i = 0; i < cur_count; i++) {
@@ -1483,11 +1520,28 @@ static int scan_and_open_into_selected(void) {
                     }
                 }
 
+                int detach_ret = 0;
                 if (p_sceUsbdDetachKernelDriver) {
-                    p_sceUsbdDetachKernelDriver(h, det.interface_num);
+                    detach_ret = p_sceUsbdDetachKernelDriver(h, det.interface_num);
                 }
 
-                if (p_sceUsbdClaimInterface(h, det.interface_num) == 0) {
+                int claim_ret = p_sceUsbdClaimInterface(h, det.interface_num);
+                if (claim_ret != 0) {
+                    // OneFamily ES: the OS may still hold the interface (e.g. a generic driver bound to
+                    // the XInput interface of a wired Xbox 360 pad). Retry once after a short pause
+                    // and leave a trace in the log instead of failing silently.
+                    daemon_sys_usleep(50000);
+                    if (p_sceUsbdDetachKernelDriver) {
+                        detach_ret = p_sceUsbdDetachKernelDriver(h, det.interface_num);
+                    }
+                    claim_ret = p_sceUsbdClaimInterface(h, det.interface_num);
+                    if (claim_ret != 0 && should_log_claim_fail(desc.idVendor, desc.idProduct)) {
+                        daemon_log(LOG_LEVEL_WARN, "ClaimInterface failed for VID:0x%04X PID:0x%04X type=%d IF=%d (claim=0x%08X, detach=0x%08X)",
+                                   desc.idVendor, desc.idProduct, (int)det.type, det.interface_num, claim_ret, detach_ret);
+                    }
+                }
+
+                if (claim_ret == 0) {
                     if (det.alt_setting > 0 && p_sceUsbdSetInterfaceAltSetting) {
                         int as_ret = p_sceUsbdSetInterfaceAltSetting(h, det.interface_num, det.alt_setting);
                         daemon_log(LOG_LEVEL_INFO, "SetInterfaceAltSetting(IF=%d, alt=%d) = 0x%08X", det.interface_num, det.alt_setting, as_ret);
@@ -1657,7 +1711,12 @@ static int scan_and_open_into_selected(void) {
                 } else {
                     p_sceUsbdClose(h);
                 }
+            } else if (should_log_claim_fail(desc.idVendor, desc.idProduct)) {
+                daemon_log(LOG_LEVEL_WARN, "sceUsbdOpen failed for VID:0x%04X PID:0x%04X type=%d (handle=%p)",
+                           desc.idVendor, desc.idProduct, (int)det.type, (void*)h);
             }
+        } else if (desc.bDeviceClass == 0xFF && should_log_claim_fail(desc.idVendor, desc.idProduct)) {
+            log_unrecognized_vendor_device(dev, &desc);
         }
     }
 
@@ -2322,6 +2381,14 @@ static void usb_pad_poll(void) {
         }
     }
 
+    if (s_pad->st.type == CONTROLLER_XBOX360 && !s_pad->x360_got_input && !s_pad->x360_rewoken &&
+        !s_pad->st.is_wireless && daemon_sys_time_us() - s_pad->connect_time_us > 2000000ULL) {
+        // OneFamily ES: no input report 2 s after claim - repeat the wake-up/LED handshake once
+        s_pad->x360_rewoken = true;
+        daemon_log(LOG_LEVEL_WARN, "Xbox 360: no input report 2 s after claim (last ret=0x%08X), repeating handshake", ret);
+        init_xbox360_controller(s_pad->dev_handle, (uint8_t)s_pad->claimed_interface, s_pad->st.endpoint_out, 0);
+    }
+
     if (ret == 0 && transferred > 0) {
         s_pad->consecutive_disconnects = 0;
         s_pad->consecutive_transfer_errors = 0;
@@ -2352,6 +2419,12 @@ static void usb_pad_poll(void) {
             s_trans_cfg.invert_right_y = 1;
         }
 
+        if (s_pad->st.type == CONTROLLER_XBOX360 && transferred > 0 && transferred < 14 && s_pad->logged_x360_short < 5) {
+            // OneFamily ES: wired 360 pads send short status packets (LED, rumble, headset) at start
+            daemon_log(LOG_LEVEL_INFO, "Xbox 360 short packet [%d bytes]: %02X %02X %02X", transferred,
+                       rx[0], transferred > 1 ? rx[1] : 0, transferred > 2 ? rx[2] : 0);
+            s_pad->logged_x360_short++;
+        }
         if (s_pad->st.type == CONTROLLER_XBOX360 && transferred >= 14) {
             if (s_pad->logged_x360_report < 5) {
                 daemon_log(LOG_LEVEL_INFO, "Xbox 360 report [%d bytes, wireless=%d]: rx[0]=0x%02X rx[1]=0x%02X rx[2]=0x%02X rx[3]=0x%02X",
@@ -2403,6 +2476,7 @@ static void usb_pad_poll(void) {
             }
 
             if (x360 != NULL) {
+                s_pad->x360_got_input = true;
                 translator_convert(x360, &ds4, &s_trans_cfg);
                 int guide_pressed = (x360->buttons_high & XBOX360_GUIDE) ? 1 : 0;
                 if (guide_pressed != s_pad->last_guide_pressed) {
