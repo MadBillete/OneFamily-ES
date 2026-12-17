@@ -2,6 +2,9 @@
 
 Todas las versiones parten de OneFamily v1.2.4-beta2 (rama `dev` de [ChiricoG/OneFamily](https://github.com/ChiricoG/OneFamily), commit `3204427`).
 
+## v2.4-multiusb3 (prueba, varios mandos USB)
+- Incluye el arreglo de la v2.3.2-beta1: al quitar un mando USB ya no se desconecta el DS4 por Bluetooth (no se llama a `sceMbusDisconnectDevice` con el handle del mando virtual).
+
 ## v2.4-multiusb2 (prueba, varios mandos USB)
 - La v2.4-beta1 congeló la PS4 al activar el JB con dos mandos USB conectados. Esta beta es para encontrar la causa:
   - El registro del daemon se guarda en disco después de cada línea, así se conserva aunque haya que apagar la consola a la fuerza.

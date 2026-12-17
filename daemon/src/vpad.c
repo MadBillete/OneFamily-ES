@@ -927,14 +927,17 @@ void vpad_slot_close(int slot) {
 
     if (handle >= 0) {
         if (p_scePadSetConnection) {
-            p_scePadSetConnection(handle, 0);
+            int r = p_scePadSetConnection(handle, 0);
+            daemon_log(LOG_LEVEL_INFO, "scePadSetConnection(0x%X, 0) = 0x%08X", handle, r);
         }
-        if (p_sceMbusDisconnectDevice) {
-            p_sceMbusDisconnectDevice(handle);
-        }
+        // OneFamily ES fix: sceMbusDisconnectDevice() takes an Mbus device id, not a
+        // libScePad handle. Passing the virtual pad handle here could disconnect the
+        // physical DS4 bound to the same user when the USB pad was unplugged.
+        // SetConnection(0) + VirtualDeviceDeleteDevice already remove the virtual pad.
         daemon_sys_usleep(30000);
         if (p_scePadVirtualDeviceDeleteDevice) {
-            p_scePadVirtualDeviceDeleteDevice(handle);
+            int r = p_scePadVirtualDeviceDeleteDevice(handle);
+            daemon_log(LOG_LEVEL_INFO, "scePadVirtualDeviceDeleteDevice(0x%X) = 0x%08X", handle, r);
         }
     }
 
