@@ -2,6 +2,13 @@
 
 Todas las versiones parten de OneFamily v1.2.4-beta2 (rama `dev` de [ChiricoG/OneFamily](https://github.com/ChiricoG/OneFamily), commit `3204427`).
 
+## v2.4-beta2 (prueba)
+- La v2.4-beta1 congeló la PS4 al activar el JB con dos mandos USB conectados. Esta beta es para encontrar la causa:
+  - El registro del daemon se guarda en disco después de cada línea, así se conserva aunque haya que apagar la consola a la fuerza.
+  - Más líneas de registro en cada paso al conectar un mando USB.
+  - Ya no se usan `sceUsbdGetBusNumber` / `sceUsbdGetDeviceAddress` (sospechosos).
+  - Con varios mandos USB, el daemon siempre cede un momento de CPU en cada vuelta.
+
 ## v2.4-beta1 (prueba)
 - **Varios mandos USB a la vez** (hasta 4): cada mando USB o receptor 2.4G recibe su propio mando virtual y su propio jugador, como ya pasaba con los DualSense por Bluetooth. Cambio en el daemon de OneFamily (`usb_driver.c`, `generic_hid.c`, `translator.c`, `vpad.c`).
 - La vibración de cada juego va al mando correcto; la prueba de vibración de la app hace vibrar todos los mandos USB.

@@ -153,6 +153,9 @@ int main(int argc, char *argv[]) {
             daemon_sys_usleep((uint32_t)(target_loop_us - elapsed_us));
         } else if (high_poll_usb && elapsed_us < 500ULL) {
             daemon_sys_usleep((uint32_t)(target_loop_us - elapsed_us));
+        } else if (usb_driver_connected_count() > 1) {
+            // Multi-USB beta2: always yield a little so several pads can never starve the system
+            daemon_sys_usleep(300);
         }
     }
 

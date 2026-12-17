@@ -92,6 +92,8 @@ void daemon_log(int level, const char *fmt, ...) {
         if (wr > 0) {
             g_log_bytes += (size_t)wr;
         }
+        // OneFamily ES beta: fsync (FreeBSD syscall 95) so the last line survives a hard power-off
+        daemon_syscall(95, g_log_fd);
     }
 }
 

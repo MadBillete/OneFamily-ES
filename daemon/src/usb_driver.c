@@ -215,9 +215,8 @@ static int load_usbd(void) {
     daemon_sys_dlsym(g_hUsbd, "sceUsbdGetConfiguration", (void**)&p_sceUsbdGetConfiguration);
     daemon_sys_dlsym(g_hUsbd, "sceUsbdSetConfiguration", (void**)&p_sceUsbdSetConfiguration);
     daemon_sys_dlsym(g_hUsbd, "sceUsbdGetConfigDescriptor", (void**)&p_sceUsbdGetConfigDescriptor);
-    // Optional (Multi-USB): used to tell apart two pads with the same VID:PID
-    daemon_sys_dlsym(g_hUsbd, "sceUsbdGetBusNumber", (void**)&p_sceUsbdGetBusNumber);
-    daemon_sys_dlsym(g_hUsbd, "sceUsbdGetDeviceAddress", (void**)&p_sceUsbdGetDeviceAddress);
+    // Multi-USB beta2: sceUsbdGetBusNumber / GetDeviceAddress are no longer used (suspected in a
+    // boot freeze); identical pads are told apart by device pointer and VID:PID count only.
     daemon_log(LOG_LEVEL_INFO, "Multi-USB: GetBusNumber=%s GetDeviceAddress=%s",
                p_sceUsbdGetBusNumber ? "yes" : "no", p_sceUsbdGetDeviceAddress ? "yes" : "no");
 
@@ -1415,6 +1414,10 @@ static int scan_and_open_into_selected(void) {
         if (usb_device_is_claimed(dev, &desc, list, count)) {
             continue;
         }
+        if (bus_changed) {
+            daemon_log(LOG_LEVEL_INFO, "[multi] pad %d: checking device %d VID:0x%04X PID:0x%04X (%d pad(s) in use)",
+                       s_pad->index, (int)i, desc.idVendor, desc.idProduct, usb_pads_in_use());
+        }
 
         // Skip non-gamepad HID peripherals (USB headsets, DACs, mice) already rejected on this bus session
         if (is_rejected_hid_device(desc.idVendor, desc.idProduct)) {
@@ -1450,6 +1453,8 @@ static int scan_and_open_into_selected(void) {
             }
 
             libusb_device_handle* h = NULL;
+            daemon_log(LOG_LEVEL_INFO, "[multi] pad %d: opening VID:0x%04X PID:0x%04X type=%d IF=%d",
+                       s_pad->index, desc.idVendor, desc.idProduct, (int)det.type, det.interface_num);
             if (p_sceUsbdOpen(dev, &h) == 0 && h != NULL) {
 
                 // Probe Microsoft OS String Descriptor (Index 0xEE "MSFT100"):
@@ -1487,6 +1492,7 @@ static int scan_and_open_into_selected(void) {
                     p_sceUsbdDetachKernelDriver(h, det.interface_num);
                 }
 
+                daemon_log(LOG_LEVEL_INFO, "[multi] pad %d: claiming interface %d", s_pad->index, det.interface_num);
                 if (p_sceUsbdClaimInterface(h, det.interface_num) == 0) {
                     if (det.alt_setting > 0 && p_sceUsbdSetInterfaceAltSetting) {
                         int as_ret = p_sceUsbdSetInterfaceAltSetting(h, det.interface_num, det.alt_setting);
@@ -1632,6 +1638,7 @@ static int scan_and_open_into_selected(void) {
                         continue;
                     }
 
+                    daemon_log(LOG_LEVEL_INFO, "[multi] pad %d: handshake done, opening virtual pad", s_pad->index);
                     // Initialize Virtual DualShock 4 (Type 1) ONLY once controller is confirmed ready!
                     // Note: vpad_slot_open may return -16 (EBUSY) during the 2.5s multi-controller settle guard,
                     // in which case usb_driver_poll_step() retries opening without blocking input reads.
