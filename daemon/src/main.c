@@ -60,7 +60,7 @@ int main(int argc, char *argv[]) {
 
     // 1. Initialize Safe Kernel resolution and Logging
     daemon_log_init();
-    daemon_log(LOG_LEVEL_INFO, "=== OneFamily Daemon " ONEFAMILY_VERSION_STRING " (Native) Starting ===");
+    daemon_log(LOG_LEVEL_INFO, "=== OneFamily Daemon " ONEFAMILY_VERSION_STRING " (Native, OneFamily ES 2.3.2-beta1) Starting ===");
     daemon_kernel_init();
 
     // Ensure persistent storage and controller profile directories exist (/data and /user/data for FW 5.05)
